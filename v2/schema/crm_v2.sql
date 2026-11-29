@@ -18,7 +18,7 @@
 --
 -- Conventions
 --   * Every timestamp is timestamptz (stored in UTC, shown in any time zone).
---   * Money is numeric(12,2) in a single currency (see docs/open_questions.md).
+--   * Money is numeric(12,2) in a single currency (USD, see docs/decisions.md).
 --   * Surrogate keys are bigint identity columns. Lookup tables use readable
 --     text codes as keys (for example reason_code = 'ns_forgot') so queries
 --     stay easy to read.
@@ -48,14 +48,17 @@ comment on schema crm_v2 is
 -- -----------------------------------------------------------------------------
 create type crm_v2.rep_role            as enum ('setter', 'closer', 'manager');
 create type crm_v2.appointment_type    as enum ('setter_call', 'closer_call');
-create type crm_v2.appointment_status  as enum ('scheduled', 'showed', 'no_show', 'canceled', 'rescheduled');
+create type crm_v2.appointment_status  as enum ('scheduled', 'showed', 'no_show', 'canceled', 'canceled_by_us', 'rescheduled');
+create type crm_v2.confirmation_status as enum ('pending', 'confirmed', 'unconfirmed', 'declined');
+create type crm_v2.comp_type           as enum ('base_pay', 'commission', 'bonus', 'clawback');
 create type crm_v2.reason_category     as enum (
   'disqualification',      -- lead does not fit (budget, ICP, timing...)
   'lost',                  -- qualified lead said no
   'nurture',               -- not now, follow up later
   'stage_regression',      -- an opportunity moved backwards or was reopened
   'no_show',
-  'cancellation',
+  'cancellation',          -- the contact canceled
+  'canceled_by_us',        -- we canceled (mainly: contact did not confirm)
   'reschedule',
   'reassignment',          -- setter or closer changed on an opportunity
   'discount',
@@ -63,14 +66,15 @@ create type crm_v2.reason_category     as enum (
   'refund',
   'chargeback',
   'plan_change',           -- payment plan restructured
-  'contract_cancellation'  -- signed contract canceled or defaulted
+  'contract_cancellation', -- signed contract canceled or defaulted
+  'clawback'               -- commission taken back from a rep
 );
 create type crm_v2.payment_txn_type    as enum ('charge', 'refund', 'chargeback', 'chargeback_reversal');
 create type crm_v2.payment_txn_status  as enum ('pending', 'succeeded', 'failed');
 create type crm_v2.contract_status     as enum ('active', 'paid_off', 'canceled', 'defaulted');
 
 -- Business time zone used to bucket timestamps into days and months.
--- One place to change it (see docs/open_questions.md).
+-- One place to change it (America/New_York, see docs/decisions.md).
 create function crm_v2.biz_date(ts timestamptz) returns date
 language sql immutable parallel safe
 as $$ select (ts at time zone 'America/New_York')::date $$;
@@ -269,13 +273,21 @@ create table crm_v2.opportunities (
   contact_id        bigint not null references crm_v2.contacts,
   offer_id          bigint references crm_v2.offers,   -- offer pitched; may be unknown early
   created_at        timestamptz not null default now(),  -- = lead created time, start of speed-to-lead clock
+  source_touchpoint_id bigint references crm_v2.touchpoints,  -- the touch that created the lead (form, booking, DM...)
+  -- Lead intel score: 1 (weak) to 4 (best), set by a rep or enrichment.
+  -- Score 3 or 4 plus an eligible source lets a lead skip the setter call.
+  intel_score       smallint check (intel_score between 1 and 4),
+  intel_scored_at   timestamptz,
+  intel_scored_by_rep_id bigint references crm_v2.reps,  -- null = automated enrichment
   -- Current state. Maintained ONLY by the stage-history trigger (a deliberate,
   -- controlled copy so "where is this deal now" does not need a window function).
   current_stage     text not null default 'new_lead' references crm_v2.pipeline_stages,
   stage_changed_at  timestamptz not null default now(),
-  updated_at        timestamptz not null default now()
+  updated_at        timestamptz not null default now(),
+  constraint intel_score_has_time check ((intel_score is null) = (intel_scored_at is null))
 );
 create index on crm_v2.opportunities (contact_id);
+create index on crm_v2.opportunities (source_touchpoint_id);
 create index on crm_v2.opportunities (current_stage);
 create index on crm_v2.opportunities (created_at);
 comment on table crm_v2.opportunities is
@@ -351,9 +363,14 @@ create table crm_v2.appointments (
   status                           crm_v2.appointment_status not null default 'scheduled',
   actual_start                     timestamptz,                              -- when both sides were on the call
   ended_at                         timestamptz,
-  canceled_at                      timestamptz,   -- when the slot was given up (canceled or rescheduled)
-  canceled_by                      text check (canceled_by in ('lead', 'rep', 'system')),
-  status_reason_code               text references crm_v2.reason_codes,     -- why no_show / canceled / rescheduled
+  canceled_at                      timestamptz,   -- when the slot was given up (canceled, canceled_by_us or rescheduled)
+  canceled_by                      text check (canceled_by in ('contact', 'rep', 'system')),
+  status_reason_code               text references crm_v2.reason_codes,     -- why no_show / canceled / canceled_by_us / rescheduled
+  -- Confirmation: we ask the contact to confirm before the call.
+  confirmation_status              crm_v2.confirmation_status not null default 'pending',
+  confirmation_requested_at        timestamptz,   -- when we sent the confirmation request (first one)
+  confirmed_at                     timestamptz,   -- confirmation date: when the contact confirmed
+  confirmation_status_at           timestamptz,   -- when confirmation_status last left 'pending'
   outcome                          text check (outcome in ('qualified', 'disqualified', 'follow_up', 'nurture', 'won', 'lost')),
   rescheduled_from_appointment_id  bigint unique references crm_v2.appointments,
   created_at                       timestamptz not null default now(),
@@ -364,18 +381,29 @@ create table crm_v2.appointments (
   constraint showed_has_start    check ((status = 'showed') = (actual_start is not null)),
   constraint outcome_only_if_showed check (outcome is null or status = 'showed'),
   constraint end_after_start     check (ended_at is null or (actual_start is not null and ended_at >= actual_start)),
-  constraint cancel_fields       check ((status in ('canceled', 'rescheduled')) = (canceled_at is not null and canceled_by is not null)),
+  constraint cancel_fields       check ((status in ('canceled', 'canceled_by_us', 'rescheduled')) = (canceled_at is not null and canceled_by is not null)),
+  constraint canceled_means_contact check (status <> 'canceled' or canceled_by = 'contact'),
+  constraint canceled_by_us_means_us check (status <> 'canceled_by_us' or canceled_by in ('rep', 'system')),
   constraint cancel_after_booking check (canceled_at is null or canceled_at >= booked_at),
-  constraint reason_when_missed  check (status not in ('no_show', 'canceled', 'rescheduled') or status_reason_code is not null)
+  constraint reason_when_missed  check (status not in ('no_show', 'canceled', 'canceled_by_us', 'rescheduled') or status_reason_code is not null),
+  constraint confirmed_has_date  check ((confirmation_status = 'confirmed') = (confirmed_at is not null)),
+  constraint confirmation_resolved_time check ((confirmation_status = 'pending') = (confirmation_status_at is null)),
+  constraint unconfirmed_was_asked check (confirmation_status not in ('unconfirmed', 'declined') or confirmation_requested_at is not null),
+  constraint confirmation_order  check (
+        (confirmation_requested_at is null or confirmation_requested_at >= booked_at)
+    and (confirmed_at is null or (confirmed_at >= booked_at and confirmed_at <= scheduled_end)))
 );
 create index on crm_v2.appointments (opportunity_id, appointment_type, scheduled_start);
 create index on crm_v2.appointments (host_rep_id, scheduled_start);
 create index on crm_v2.appointments (booked_by_rep_id) where booked_by_rep_id is not null;
 create index on crm_v2.appointments (status, scheduled_start);
+create index on crm_v2.appointments (confirmation_status, scheduled_start);
 comment on table crm_v2.appointments is
   'One booked call slot. Grain: booking. A reschedule closes the old row (status rescheduled) and creates a new row that points back via rescheduled_from_appointment_id.';
 comment on column crm_v2.appointments.status is
-  'scheduled = not happened yet; showed = call held; no_show = lead did not attend; canceled = slot dropped with no replacement; rescheduled = slot moved to a new appointment row.';
+  'scheduled = not happened yet; showed = call held; no_show = contact did not attend and did not cancel (late cancels are cancels, not no-shows); canceled = the contact canceled with no replacement; canceled_by_us = we canceled, mainly because the contact did not confirm; rescheduled = slot moved to a new appointment row.';
+comment on column crm_v2.appointments.confirmation_status is
+  'pending = no answer yet (or not asked yet); confirmed = contact confirmed (confirmed_at is the confirmation date); unconfirmed = asked, no confirmation by the deadline; declined = contact said they cannot make it.';
 
 -- =============================================================================
 -- 5. MONEY
@@ -475,6 +503,34 @@ create index on crm_v2.payments (status, resolved_at);
 comment on table crm_v2.payments is
   'Append-mostly money ledger. Grain: one transaction attempt. Only succeeded rows move cash: charge and chargeback_reversal add, refund and chargeback subtract.';
 
+-- Rep pay, so CAC can be fully loaded (media + people).
+create table crm_v2.rep_compensation (
+  comp_id        bigint generated always as identity primary key,
+  rep_id         bigint not null references crm_v2.reps,
+  comp_type      crm_v2.comp_type not null,
+  amount         numeric(12,2) not null check (amount > 0),   -- always positive; clawback subtracts
+  period_start   date,                -- base_pay (and optional for bonus): first day covered
+  period_end     date,                -- exclusive: first day NOT covered
+  contract_id    bigint references crm_v2.contracts,   -- commission / clawback: the sale it belongs to
+  payment_id     bigint references crm_v2.payments,    -- optional: commission paid on a specific collected payment
+  earned_at      timestamptz not null,                 -- when the pay was earned (cost date for commissions and bonuses)
+  paid_at        timestamptz,                          -- when payroll paid it
+  reason_code    text references crm_v2.reason_codes,  -- required for clawbacks
+  note           text,
+  created_at     timestamptz not null default now(),
+  updated_at     timestamptz not null default now(),
+  constraint comp_period_order    check (period_end is null or (period_start is not null and period_end > period_start)),
+  constraint base_pay_has_period  check (comp_type <> 'base_pay' or (period_start is not null and period_end is not null and contract_id is null)),
+  constraint commission_has_sale  check (comp_type not in ('commission', 'clawback') or contract_id is not null),
+  constraint payment_only_on_commission check (payment_id is null or comp_type in ('commission', 'clawback')),
+  constraint clawback_has_reason  check (comp_type <> 'clawback' or reason_code is not null),
+  constraint paid_after_earned    check (paid_at is null or paid_at >= earned_at)
+);
+create index on crm_v2.rep_compensation (rep_id, earned_at);
+create index on crm_v2.rep_compensation (contract_id) where contract_id is not null;
+comment on table crm_v2.rep_compensation is
+  'Pay earned by reps. Grain: one pay item (a base pay period, a commission, a bonus or a clawback). Feeds fully loaded CAC.';
+
 -- =============================================================================
 -- 6. AUDIT
 -- =============================================================================
@@ -537,8 +593,13 @@ begin
     perform crm_v2.assert_reason(new.status_reason_code,
       case new.status when 'no_show' then 'no_show'::crm_v2.reason_category
                       when 'canceled' then 'cancellation'
+                      when 'canceled_by_us' then 'canceled_by_us'
                       when 'rescheduled' then 'reschedule' end,
       'appointments.status_reason_code');
+    -- "contact did not confirm" is only a valid reason if the confirmation really is unconfirmed
+    if new.status_reason_code = 'cbu_not_confirmed' and new.confirmation_status <> 'unconfirmed' then
+      raise exception 'canceled_by_us with reason cbu_not_confirmed requires confirmation_status = unconfirmed (it is %)', new.confirmation_status;
+    end if;
     if new.rescheduled_from_appointment_id is not null then
       select * into v_prev from crm_v2.appointments where appointment_id = new.rescheduled_from_appointment_id;
       if v_prev.status <> 'rescheduled' or v_prev.opportunity_id <> new.opportunity_id
@@ -564,9 +625,40 @@ begin
          where opportunity_id = new.opportunity_id and role = new.role) then
       raise exception 'a reassignment (not the first % on this opportunity) needs a reassignment reason', new.role;
     end if;
+  elsif tg_table_name = 'rep_compensation' then
+    perform crm_v2.assert_reason(new.reason_code, 'clawback', 'rep_compensation.reason_code');
+    if new.payment_id is not null and not exists (
+         select 1 from crm_v2.payments where payment_id = new.payment_id and contract_id = new.contract_id) then
+      raise exception 'rep_compensation.payment_id must belong to the same contract';
+    end if;
+  elsif tg_table_name = 'opportunities' then
+    if new.source_touchpoint_id is not null and not exists (
+         select 1 from crm_v2.touchpoints
+          where touchpoint_id = new.source_touchpoint_id and contact_id = new.contact_id
+            and touched_at <= new.created_at) then
+      raise exception 'source_touchpoint_id must be a touch by the same contact at or before the lead was created';
+    end if;
   end if;
   return new;
 end $$;
+
+-- Skip-setter rule (decision 5): a lead may go straight to a closer only if
+--   source = website booking from organic search, LinkedIn inbound, or referral
+--   AND intel score is 3 or 4 (scored at or before the moment of the skip).
+create function crm_v2.can_skip_setter(p_opportunity_id bigint, p_at timestamptz)
+returns boolean language sql stable as $$
+  select exists (
+    select 1
+      from crm_v2.opportunities o
+      join crm_v2.touchpoints t on t.touchpoint_id = o.source_touchpoint_id
+     where o.opportunity_id = p_opportunity_id
+       and o.intel_score in (3, 4)
+       and o.intel_scored_at <= p_at
+       and (   (t.channel_code = 'organic_search' and t.touch_type = 'calendar_booking')
+            or t.channel_code in ('linkedin_inbound', 'referral')))
+$$;
+comment on function crm_v2.can_skip_setter(bigint, timestamptz) is
+  'True if the opportunity may skip the setter call at time p_at: eligible source and intel score 3 or 4.';
 
 -- 7d. Stage history rules + keeping opportunities.current_stage in sync.
 --     Rules enforced:
@@ -576,6 +668,9 @@ end $$;
 --       * moving to lost / disqualified / nurture needs a reason of that category
 --       * moving backwards on the happy path, or reopening a closed deal,
 --         needs a stage_regression reason
+--       * won needs a signed contract AND a succeeded first charge at or before the change
+--       * reaching closer_booked or later without ever being qualified (skipping
+--         the setter) is only allowed when can_skip_setter() is true
 create function crm_v2.trg_stage_history_before() returns trigger
 language plpgsql as $$
 declare
@@ -616,6 +711,28 @@ begin
       raise exception 'moving backwards from % to % requires a stage_regression reason', new.from_stage, new.to_stage;
     end if;
     perform crm_v2.assert_reason(new.reason_code, 'stage_regression', 'opportunity_stage_history.reason_code');
+  end if;
+
+  -- Won = contract signed AND first payment cleared (decision 1).
+  if new.to_stage = 'won' and not exists (
+       select 1
+         from crm_v2.contracts k
+         join crm_v2.payments p on p.contract_id = k.contract_id
+        where k.opportunity_id = new.opportunity_id
+          and k.signed_at <= new.changed_at
+          and p.txn_type = 'charge' and p.status = 'succeeded'
+          and p.resolved_at <= new.changed_at) then
+    raise exception 'opportunity % cannot be won at %: needs a signed contract and a succeeded first payment by then',
+      new.opportunity_id, new.changed_at;
+  end if;
+
+  -- Skipping the setter (decision 5).
+  if v_to.is_progression and v_to.stage_order >= 50
+     and not exists (select 1 from crm_v2.opportunity_stage_history
+                      where opportunity_id = new.opportunity_id and to_stage = 'qualified')
+     and not crm_v2.can_skip_setter(new.opportunity_id, new.changed_at) then
+    raise exception 'opportunity % cannot reach % without being qualified by a setter: skipping needs an eligible source (organic search booking, LinkedIn inbound, referral) and intel score 3 or 4',
+      new.opportunity_id, new.to_stage;
   end if;
 
   -- Sync the current stage here (BEFORE trigger) rather than in an AFTER
@@ -705,7 +822,8 @@ begin
       ('campaigns', 'campaign_id'), ('opportunities', 'opportunity_id'),
       ('opportunity_assignments', 'assignment_id'), ('appointments', 'appointment_id'),
       ('contracts', 'contract_id'), ('payment_plans', 'payment_plan_id'),
-      ('installments', 'installment_id'), ('payments', 'payment_id')
+      ('installments', 'installment_id'), ('payments', 'payment_id'),
+      ('rep_compensation', 'comp_id')
     ) as v(tbl, pk)
   loop
     execute format('create trigger set_updated_at before update on crm_v2.%I
@@ -715,7 +833,7 @@ begin
   end loop;
 
   -- reason validation
-  for t in select unnest(array['appointments', 'contracts', 'payment_plans', 'payments', 'opportunity_assignments']) as tbl
+  for t in select unnest(array['appointments', 'contracts', 'payment_plans', 'payments', 'opportunity_assignments', 'rep_compensation', 'opportunities']) as tbl
   loop
     execute format('create trigger validate_reasons before insert or update on crm_v2.%I
                     for each row execute function crm_v2.trg_validate_reasons()', t.tbl);
@@ -772,7 +890,7 @@ values
    'Closer call booked, or nurture / disqualified.',
    true, false, false, 'setter'),
   ('closer_booked', 50, 'Closer call booked', 'A sales call with a closer is on the calendar.',
-   'A closer_call appointment exists with status scheduled.',
+   'A closer_call appointment exists with status scheduled. Arriving here without the qualified stage (skipping the setter) is allowed only for organic search bookings, LinkedIn inbound or referrals with intel score 3 or 4.',
    'Closer call held. No-shows and reschedules do not move the stage.',
    true, false, false, 'closer'),
   ('closer_held', 60, 'Closer call held', 'The closer ran the sales call and made the offer.',
@@ -783,8 +901,8 @@ values
    'Closer call outcome = follow_up.',
    'Won, lost or nurture. Extra closer calls booked here do not move the stage.',
    true, false, false, 'closer'),
-  ('won', 80, 'Won', 'Contract signed and first payment (or deposit) succeeded.',
-   'Contract row created and first charge succeeded.',
+  ('won', 80, 'Won', 'Contract signed and first payment (or deposit) cleared.',
+   'Contract signed AND first charge succeeded (enforced by trigger). won_at = the time of this transition.',
    'Terminal. Reopening requires a stage_regression reason.',
    true, true, true, null),
   ('nurture', 85, 'Nurture', 'Not now. Parked for a later follow-up sequence.',
@@ -822,11 +940,15 @@ insert into crm_v2.reason_codes (reason_code, category, label) values
   ('ns_conflict',           'no_show',          'Had a conflict and did not tell us'),
   ('ns_tech_issue',         'no_show',          'Could not join (link, audio, device)'),
   ('ns_unknown',            'no_show',          'No reason given'),
-  ('cx_not_interested',     'cancellation',     'No longer interested'),
-  ('cx_booked_by_mistake',  'cancellation',     'Booked by mistake or duplicate booking'),
-  ('cx_rep_unavailable',    'cancellation',     'Rep unavailable, no new slot offered'),
-  ('cx_disqualified_prior', 'cancellation',     'Canceled because the lead was disqualified before the call'),
-  ('rs_lead_conflict',      'reschedule',       'Lead had a conflict'),
+  ('cx_not_interested',     'cancellation',     'Contact no longer interested'),
+  ('cx_booked_by_mistake',  'cancellation',     'Contact booked by mistake or twice'),
+  ('cx_conflict_no_rebook', 'cancellation',     'Contact had a conflict and did not rebook'),
+  ('cx_bought_elsewhere',   'cancellation',     'Contact chose another solution before the call'),
+  ('cx_no_reason',          'cancellation',     'Contact canceled without a reason'),
+  ('cbu_not_confirmed',     'canceled_by_us',   'Contact did not confirm by the deadline'),
+  ('cbu_disqualified_before_call', 'canceled_by_us', 'We disqualified the lead before the call'),
+  ('cbu_duplicate_booking', 'canceled_by_us',   'Duplicate booking removed by us'),
+  ('rs_contact_conflict',   'reschedule',       'Contact had a conflict'),
   ('rs_rep_conflict',       'reschedule',       'Rep had a conflict'),
   ('rs_after_no_show',      'reschedule',       'Rebooked right after a no-show'),
   ('ra_round_robin',        'reassignment',     'Round-robin rebalancing'),
@@ -849,7 +971,10 @@ insert into crm_v2.reason_codes (reason_code, category, label) values
   ('pc_pay_off_early',      'plan_change',      'Customer pays the balance early'),
   ('cc_refunded',           'contract_cancellation', 'Canceled with refund'),
   ('cc_payment_default',    'contract_cancellation', 'Stopped paying (default)'),
-  ('cc_chargeback',         'contract_cancellation', 'Canceled after chargeback');
+  ('cc_chargeback',         'contract_cancellation', 'Canceled after chargeback'),
+  ('cl_refund',             'clawback',         'Commission clawed back after a refund'),
+  ('cl_chargeback',         'clawback',         'Commission clawed back after a chargeback'),
+  ('cl_default',            'clawback',         'Commission clawed back after a payment default');
 
 insert into crm_v2.marketing_channels (channel_code, display_name, is_paid) values
   ('paid_social',    'Paid social (Meta, TikTok)',  true),
@@ -858,6 +983,7 @@ insert into crm_v2.marketing_channels (channel_code, display_name, is_paid) valu
   ('organic_social', 'Organic social',              false),
   ('organic_video',  'Organic YouTube',             false),
   ('organic_search', 'Organic search / SEO',        false),
+  ('linkedin_inbound', 'LinkedIn inbound (organic)', false),
   ('email',          'Email / newsletter',          false),
   ('referral',       'Referral or affiliate',       false),
   ('direct',         'Direct or unknown',           false);
@@ -875,7 +1001,8 @@ with hist as (
          max(s.stage_order) filter (where s.is_progression)          as max_progress_order,
          min(h.changed_at) filter (where h.to_stage = 'qualified')   as qualified_at,
          min(h.changed_at) filter (where h.to_stage = 'won')         as won_at,
-         count(*) filter (where h.reason_code like 'regr\_%')        as regressions
+         count(*) filter (where h.reason_code like 'regr\_%')        as regressions,
+         bool_or(h.to_stage = 'qualified')                           as ever_qualified
     from crm_v2.opportunity_stage_history h
     join crm_v2.pipeline_stages s on s.stage_code = h.to_stage
    group by h.opportunity_id
@@ -909,6 +1036,10 @@ select o.opportunity_id,
        o.created_at,
        crm_v2.biz_month(o.created_at)                                   as created_month,
        o.current_stage,
+       st.channel_code                                                  as source_channel,
+       st.touch_type                                                    as source_touch_type,
+       o.intel_score,
+       o.intel_scored_at,
        s.is_closed,
        s.is_won,
        case when s.is_closed then o.stage_changed_at end               as closed_at,
@@ -934,6 +1065,7 @@ select o.opportunity_id,
        coalesce(h.max_progress_order >= 60, false) as reached_closer_held,
        coalesce(h.max_progress_order >= 80, false) as reached_won,
        h.regressions,
+       coalesce(h.max_progress_order >= 50, false) and not coalesce(h.ever_qualified, false) as skipped_setter,
        k.contract_id,
        k.contracted_value
   from crm_v2.opportunities o
@@ -942,9 +1074,10 @@ select o.opportunity_id,
   left join outreach x  on x.opportunity_id  = o.opportunity_id
   left join appts    a  on a.opportunity_id  = o.opportunity_id
   left join owners   ow on ow.opportunity_id = o.opportunity_id
+  left join crm_v2.touchpoints st on st.touchpoint_id = o.source_touchpoint_id
   left join crm_v2.contracts k on k.opportunity_id = o.opportunity_id;
 comment on view crm_v2.v_opportunity_funnel is
-  'Grain: opportunity. Funnel milestones, speed to lead, current owners and contract value. "reached_X" = the deal got to X or further on the happy path.';
+  'Grain: opportunity. Funnel milestones, speed to lead, lead source, intel score, owners and contract value. "reached_X" = the deal got to X or further on the happy path. skipped_setter = reached closer_booked or later without ever being qualified. won_at = contract signed and first payment cleared.';
 
 -- 9b. Time spent in each stage.
 create view crm_v2.v_stage_durations as
@@ -981,7 +1114,10 @@ select a.appointment_id,
        a.status,
        a.status_reason_code,
        a.outcome,
+       a.confirmation_status,
        a.booked_at,
+       a.confirmation_requested_at,
+       a.confirmed_at,
        a.scheduled_start,
        a.actual_start,
        a.ended_at,
@@ -991,33 +1127,46 @@ select a.appointment_id,
        c.root_appointment_id,
        c.reschedule_depth,
        extract(epoch from a.scheduled_start - a.booked_at) / 3600           as booked_in_advance_hours,
+       extract(epoch from a.confirmed_at - a.confirmation_requested_at) / 3600 as hours_to_confirm,
+       extract(epoch from a.scheduled_start - a.confirmed_at) / 3600        as confirmed_hours_before_start,
        extract(epoch from a.actual_start - a.scheduled_start) / 60          as start_delay_minutes,
        extract(epoch from a.ended_at - a.actual_start) / 60                 as call_duration_minutes,
        extract(epoch from a.scheduled_start - a.canceled_at) / 3600         as canceled_hours_before_start,
        a.status <> 'scheduled'                                              as is_resolved,
        a.status in ('showed', 'no_show')                                    as is_held_eligible,
+       a.confirmation_status = 'confirmed'                                  as is_confirmed,
        a.status = 'showed' and a.actual_start <= a.scheduled_start + interval '5 minutes' as started_on_time
   from crm_v2.appointments a
   join chain c on c.appointment_id = a.appointment_id;
 comment on view crm_v2.v_appointment_facts is
-  'Grain: appointment. booked_in_advance = scheduled_start - booked_at; start_delay = actual_start - scheduled_start (negative = early). root_appointment_id groups a reschedule chain.';
+  'Grain: appointment. booked_in_advance = scheduled_start - booked_at; start_delay = actual_start - scheduled_start (negative = early); confirmed_hours_before_start = scheduled_start - confirmed_at. root_appointment_id groups a reschedule chain.';
 
--- 9d. Show, no-show, cancellation and reschedule rates by month, call type and host.
+-- 9d. Appointment rates by month, call type and host.
 create view crm_v2.v_appointment_rates_monthly as
 select scheduled_month,
        appointment_type,
        host_rep_id,
-       count(*)                                            as booked,
-       count(*) filter (where is_resolved)                 as resolved,
-       count(*) filter (where status = 'showed')           as showed,
-       count(*) filter (where status = 'no_show')          as no_shows,
-       count(*) filter (where status = 'canceled')         as canceled,
-       count(*) filter (where status = 'rescheduled')      as rescheduled,
-       round(count(*) filter (where status = 'showed')      ::numeric / nullif(count(*) filter (where is_held_eligible), 0), 4) as show_rate,
-       round(count(*) filter (where status = 'no_show')     ::numeric / nullif(count(*) filter (where is_held_eligible), 0), 4) as no_show_rate,
-       round(count(*) filter (where status = 'showed')      ::numeric / nullif(count(*) filter (where is_resolved), 0), 4)      as gross_show_rate,
-       round(count(*) filter (where status = 'canceled')    ::numeric / nullif(count(*) filter (where is_resolved), 0), 4)      as cancellation_rate,
-       round(count(*) filter (where status = 'rescheduled') ::numeric / nullif(count(*) filter (where is_resolved), 0), 4)      as reschedule_rate,
+       count(*)                                                  as booked,
+       count(*) filter (where is_resolved)                       as resolved,
+       count(*) filter (where status = 'showed')                 as showed,
+       count(*) filter (where status = 'no_show')                as no_shows,
+       count(*) filter (where status = 'canceled')               as canceled_by_contact,
+       count(*) filter (where status = 'canceled_by_us')         as canceled_by_us,
+       count(*) filter (where status = 'rescheduled')            as rescheduled,
+       count(*) filter (where confirmation_requested_at is not null and is_resolved) as confirmation_requested,
+       count(*) filter (where is_confirmed and is_resolved)      as confirmed,
+       round(count(*) filter (where status = 'showed')         ::numeric / nullif(count(*) filter (where is_held_eligible), 0), 4) as show_rate,
+       round(count(*) filter (where status = 'no_show')        ::numeric / nullif(count(*) filter (where is_held_eligible), 0), 4) as no_show_rate,
+       round(count(*) filter (where status = 'showed')         ::numeric / nullif(count(*) filter (where is_resolved), 0), 4)      as gross_show_rate,
+       round(count(*) filter (where status = 'canceled')       ::numeric / nullif(count(*) filter (where is_resolved), 0), 4)      as cancellation_rate,
+       round(count(*) filter (where status = 'canceled_by_us') ::numeric / nullif(count(*) filter (where is_resolved), 0), 4)      as canceled_by_us_rate,
+       round(count(*) filter (where status = 'rescheduled')    ::numeric / nullif(count(*) filter (where is_resolved), 0), 4)      as reschedule_rate,
+       round(count(*) filter (where is_confirmed and is_resolved)::numeric
+             / nullif(count(*) filter (where confirmation_requested_at is not null and is_resolved), 0), 4)                     as confirmation_rate,
+       round(count(*) filter (where status = 'showed' and is_confirmed)::numeric
+             / nullif(count(*) filter (where is_held_eligible and is_confirmed), 0), 4)                                         as show_rate_confirmed,
+       round(count(*) filter (where status = 'showed' and not is_confirmed)::numeric
+             / nullif(count(*) filter (where is_held_eligible and not is_confirmed), 0), 4)                                     as show_rate_unconfirmed,
        round(avg(booked_in_advance_hours), 1)                                                        as avg_booked_in_advance_hours,
        round(percentile_cont(0.5) within group (order by booked_in_advance_hours)::numeric, 1)       as median_booked_in_advance_hours,
        round(percentile_cont(0.5) within group (order by start_delay_minutes)::numeric, 1)           as median_start_delay_minutes,
@@ -1027,25 +1176,48 @@ select scheduled_month,
   from crm_v2.v_appointment_facts
  group by scheduled_month, appointment_type, host_rep_id;
 comment on view crm_v2.v_appointment_rates_monthly is
-  'Grain: month x call type x host rep. Anchored on scheduled_start. Show/no-show use held-eligible calls (showed + no_show); cancel/reschedule use all resolved bookings.';
+  'Grain: month x call type x host rep. Anchored on scheduled_start. Show/no-show use held-eligible calls (showed + no_show). Cancellation (by contact), canceled-by-us and reschedule rates use all resolved bookings. Confirmation rate uses resolved bookings where a confirmation was requested.';
 
--- 9e. Attribution: weight of every eligible touch under four models.
---     Eligible = touches by the contact in the 90 days up to and including
---     the moment the opportunity was created.
+-- 9e. Attribution: weight of every eligible touch under four models, in two scopes.
+--   scope 'lead' : every opportunity; touches up to and including lead creation.
+--                  Used for lead counts and cost per lead.
+--   scope 'sale' : won opportunities only; ALL touches up to the won moment
+--                  (contract signed and first payment cleared). Used for
+--                  customers, revenue, CAC and ROAS.
+--   Lost, disqualified and open deals have no revenue, so they only get lead scope.
+--   For a repeat buyer, touches before the previous opportunity was created
+--   belong to that earlier cycle and are not counted again.
+--   Direct visits are kept in every model, including last touch.
 create view crm_v2.v_attribution_touch_weights as
-with eligible as (
+with opp as (
   select o.opportunity_id,
+         o.contact_id,
+         o.created_at,
+         lag(o.created_at) over (partition by o.contact_id order by o.created_at, o.opportunity_id) as prev_created_at,
+         w.won_at
+    from crm_v2.opportunities o
+    left join (select opportunity_id, min(changed_at) as won_at
+                 from crm_v2.opportunity_stage_history
+                where to_stage = 'won'
+                group by opportunity_id) w on w.opportunity_id = o.opportunity_id
+), windows as (
+  select opportunity_id, contact_id, prev_created_at, 'lead'::text as scope, created_at as cutoff from opp
+  union all
+  select opportunity_id, contact_id, prev_created_at, 'sale', won_at from opp where won_at is not null
+), eligible as (
+  select w.opportunity_id,
+         w.scope,
          t.touchpoint_id,
          t.touched_at,
          t.channel_code,
          t.campaign_id,
-         row_number() over (partition by o.opportunity_id order by t.touched_at, t.touchpoint_id) as touch_position,
-         count(*)     over (partition by o.opportunity_id)                                        as touch_count
-    from crm_v2.opportunities o
+         row_number() over (partition by w.opportunity_id, w.scope order by t.touched_at, t.touchpoint_id) as touch_position,
+         count(*)     over (partition by w.opportunity_id, w.scope)                                        as touch_count
+    from windows w
     join crm_v2.touchpoints t
-      on t.contact_id = o.contact_id
-     and t.touched_at <= o.created_at
-     and t.touched_at >  o.created_at - interval '90 days'
+      on t.contact_id = w.contact_id
+     and t.touched_at <= w.cutoff
+     and (w.prev_created_at is null or t.touched_at > w.prev_created_at)
 )
 select e.*,
        case when touch_position = 1 then 1.0 else 0.0 end           as first_touch_weight,
@@ -1057,11 +1229,12 @@ select e.*,
             else 0.2 / (touch_count - 2) end                        as position_based_weight
   from eligible e;
 comment on view crm_v2.v_attribution_touch_weights is
-  'Grain: opportunity x eligible touch. Weights sum to 1 per opportunity for each model. Position-based = 40% first, 40% last, 20% split across the middle.';
+  'Grain: opportunity x scope x eligible touch. Scope lead = touches up to lead creation (all deals); scope sale = all touches up to the won moment (won deals). Weights sum to 1 per opportunity, scope and model.';
 
 -- Same weights in long format (one row per model), easier to aggregate.
 create view crm_v2.v_attribution_credits as
 select w.opportunity_id,
+       w.scope,
        w.touchpoint_id,
        w.channel_code,
        w.campaign_id,
@@ -1075,7 +1248,7 @@ select w.opportunity_id,
    ('position_based', w.position_based_weight)) as m(model, weight)
  where m.weight > 0;
 comment on view crm_v2.v_attribution_credits is
-  'Grain: opportunity x touch x model. Sum of weight per opportunity and model = 1.';
+  'Grain: opportunity x scope x touch x model. Sum of weight per opportunity, scope and model = 1.';
 
 -- 9f. Installment status (derived, never stored).
 create view crm_v2.v_installment_status as
@@ -1186,10 +1359,84 @@ select contact_id,
 comment on view crm_v2.v_customer_value is
   'Grain: customer (contact with at least one contract). Realized LTV = net_cash_collected.';
 
--- 9i. Channel economics by month and attribution model: spend, leads, customers, CAC, ROAS.
---     Leads are counted in the month the opportunity was created; customers,
---     contracted value and cash in the month the contract was signed (cohort view:
---     cash collected to date from those contracts).
+-- 9i. Rep pay by month. Base pay is spread over the months it covers, by days.
+--     Commissions, bonuses and clawbacks count in the month they were earned.
+--     Clawbacks are negative.
+create view crm_v2.v_rep_comp_monthly as
+select crm_v2.biz_month(c.earned_at)      as month,
+       c.comp_id,
+       c.rep_id,
+       c.comp_type,
+       c.contract_id,
+       case when c.comp_type = 'clawback' then -c.amount else c.amount end as amount
+  from crm_v2.rep_compensation c
+ where c.comp_type <> 'base_pay'
+union all
+select m.month::date,
+       c.comp_id,
+       c.rep_id,
+       c.comp_type,
+       null::bigint,
+       round(c.amount
+             * (least(c.period_end, (m.month + interval '1 month')::date) - greatest(c.period_start, m.month::date))
+             / (c.period_end - c.period_start), 2)
+  from crm_v2.rep_compensation c
+ cross join lateral generate_series(date_trunc('month', c.period_start), (c.period_end - 1)::timestamp, interval '1 month') as m(month)
+ where c.comp_type = 'base_pay';
+comment on view crm_v2.v_rep_comp_monthly is
+  'Grain: pay item x month. Base pay is prorated by days across the months it covers; other pay counts in the month earned. Clawbacks are negative.';
+
+-- 9j. Total sales cost per month and blended CAC (no attribution needed).
+create view crm_v2.v_sales_cost_monthly as
+with months as (
+  select date_trunc('month', spend_date)::date as month from crm_v2.ad_spend_daily
+  union select month from crm_v2.v_rep_comp_monthly
+  union select crm_v2.biz_month(signed_at) from crm_v2.contracts
+), media as (
+  select date_trunc('month', spend_date)::date as month, sum(spend_amount) as media_spend
+    from crm_v2.ad_spend_daily group by 1
+), comp as (
+  select month,
+         sum(amount) filter (where comp_type = 'base_pay')   as base_pay,
+         sum(amount) filter (where comp_type = 'commission') as commissions,
+         sum(amount) filter (where comp_type = 'bonus')      as bonuses,
+         sum(amount) filter (where comp_type = 'clawback')   as clawbacks,
+         sum(amount)                                         as rep_comp
+    from crm_v2.v_rep_comp_monthly group by month
+), won as (
+  -- a customer counts in the month the deal was won (signed AND first payment cleared)
+  select crm_v2.biz_month(min(h.changed_at)) as month, h.opportunity_id
+    from crm_v2.opportunity_stage_history h
+   where h.to_stage = 'won'
+   group by h.opportunity_id
+)
+select m.month,
+       coalesce(md.media_spend, 0)                                   as media_spend,
+       coalesce(c.base_pay, 0)                                       as base_pay,
+       coalesce(c.commissions, 0)                                    as commissions,
+       coalesce(c.bonuses, 0)                                        as bonuses,
+       coalesce(c.clawbacks, 0)                                      as clawbacks,
+       coalesce(c.rep_comp, 0)                                       as rep_comp,
+       coalesce(md.media_spend, 0) + coalesce(c.rep_comp, 0)         as fully_loaded_cost,
+       (select count(*) from won w where w.month = m.month)          as new_customers,
+       round(coalesce(md.media_spend, 0) / nullif((select count(*) from won w where w.month = m.month), 0), 2) as blended_cac_media,
+       round((coalesce(md.media_spend, 0) + coalesce(c.rep_comp, 0))
+             / nullif((select count(*) from won w where w.month = m.month), 0), 2)                           as blended_cac_fully_loaded
+  from months m
+  left join media md on md.month = m.month
+  left join comp  c  on c.month  = m.month;
+comment on view crm_v2.v_sales_cost_monthly is
+  'Grain: month. Media spend plus rep pay, new customers (won in month) and blended CAC, media only and fully loaded.';
+
+-- 9k. Channel economics by month and attribution model.
+--   Leads: lead scope, counted in the month the opportunity was created.
+--   Customers and revenue: sale scope, counted in the month the deal was won
+--     (cohort view: cash collected to date from those contracts).
+--   Rep pay allocation (fully loaded CAC):
+--     * pay tied to a contract (commissions, clawbacks, contract bonuses) goes to
+--       channels by that contract's sale-scope attribution weights, in the month earned;
+--     * pay not tied to a contract (base pay, team bonuses) is shared across channels
+--       by each channel's share of attributed leads that month.
 create view crm_v2.v_channel_economics_monthly as
 with models as (
   select unnest(array['first_touch', 'last_touch', 'linear', 'position_based']) as model
@@ -1205,61 +1452,110 @@ with models as (
          sum(ac.weight) as leads
     from crm_v2.v_attribution_credits ac
     join crm_v2.opportunities o on o.opportunity_id = ac.opportunity_id
+   where ac.scope = 'lead'
    group by 1, 2, 3
+), lead_share as (
+  select month, channel_code, model, leads / sum(leads) over (partition by month, model) as share
+    from leads
+), won as (
+  select opportunity_id, crm_v2.biz_month(min(changed_at)) as won_month
+    from crm_v2.opportunity_stage_history where to_stage = 'won' group by opportunity_id
 ), customers as (
-  select f.signed_month as month, ac.channel_code, ac.model,
+  select w.won_month as month, ac.channel_code, ac.model,
          sum(ac.weight)                        as customers,
          sum(ac.weight * f.contracted_value)   as contracted_value,
          sum(ac.weight * f.net_cash_collected) as net_cash_collected
     from crm_v2.v_attribution_credits ac
+    join won w                        on w.opportunity_id = ac.opportunity_id
     join crm_v2.v_contract_financials f on f.opportunity_id = ac.opportunity_id
+   where ac.scope = 'sale'
+   group by 1, 2, 3
+), comp_contract as (
+  select rc.month, ac.channel_code, ac.model, sum(rc.amount * ac.weight) as comp
+    from crm_v2.v_rep_comp_monthly rc
+    join crm_v2.contracts k        on k.contract_id = rc.contract_id
+    join crm_v2.v_attribution_credits ac on ac.opportunity_id = k.opportunity_id and ac.scope = 'sale'
+   where rc.contract_id is not null
+   group by 1, 2, 3
+), comp_pool as (
+  select rc.month, ls.channel_code, ls.model, sum(rc.amount * ls.share) as comp
+    from crm_v2.v_rep_comp_monthly rc
+    join lead_share ls on ls.month = rc.month
+   where rc.contract_id is null
    group by 1, 2, 3
 ), keys as (
   select month, channel_code, m.model from spend cross join models m
   union select month, channel_code, model from leads
   union select month, channel_code, model from customers
+  union select month, channel_code, model from comp_contract
+  union select month, channel_code, model from comp_pool
 )
 select k.month,
        k.channel_code,
        ch.is_paid,
        k.model,
-       coalesce(s.spend, 0)                                   as spend,
-       round(coalesce(l.leads, 0), 2)                         as leads,
-       round(coalesce(c.customers, 0), 2)                     as customers,
-       round(coalesce(c.contracted_value, 0), 2)              as contracted_value,
-       round(coalesce(c.net_cash_collected, 0), 2)            as net_cash_collected,
-       round(s.spend / nullif(l.leads, 0), 2)                 as cost_per_lead,
-       round(s.spend / nullif(c.customers, 0), 2)             as cac,
-       round(c.net_cash_collected / nullif(s.spend, 0), 2)    as roas_cash,
-       round(c.contracted_value   / nullif(s.spend, 0), 2)    as roas_contracted
+       coalesce(s.spend, 0)                                                     as media_spend,
+       round(coalesce(cc.comp, 0) + coalesce(cp.comp, 0), 2)                    as rep_comp_allocated,
+       round(coalesce(s.spend, 0) + coalesce(cc.comp, 0) + coalesce(cp.comp, 0), 2) as fully_loaded_cost,
+       round(coalesce(l.leads, 0), 2)                                           as leads,
+       round(coalesce(c.customers, 0), 2)                                       as customers,
+       round(coalesce(c.contracted_value, 0), 2)                                as contracted_value,
+       round(coalesce(c.net_cash_collected, 0), 2)                              as net_cash_collected,
+       round(s.spend / nullif(l.leads, 0), 2)                                   as cost_per_lead,
+       round(s.spend / nullif(c.customers, 0), 2)                               as cac_media,
+       round((coalesce(s.spend, 0) + coalesce(cc.comp, 0) + coalesce(cp.comp, 0))
+             / nullif(c.customers, 0), 2)                                       as cac_fully_loaded,
+       round(c.net_cash_collected / nullif(s.spend, 0), 2)                      as roas_cash,
+       round(c.contracted_value   / nullif(s.spend, 0), 2)                      as roas_contracted
   from keys k
   join crm_v2.marketing_channels ch on ch.channel_code = k.channel_code
-  left join spend s     on s.month = k.month and s.channel_code = k.channel_code
-  left join leads l     on l.month = k.month and l.channel_code = k.channel_code and l.model = k.model
-  left join customers c on c.month = k.month and c.channel_code = k.channel_code and c.model = k.model;
+  left join spend s          on s.month  = k.month and s.channel_code  = k.channel_code
+  left join leads l          on l.month  = k.month and l.channel_code  = k.channel_code and l.model  = k.model
+  left join customers c      on c.month  = k.month and c.channel_code  = k.channel_code and c.model  = k.model
+  left join comp_contract cc on cc.month = k.month and cc.channel_code = k.channel_code and cc.model = k.model
+  left join comp_pool cp     on cp.month = k.month and cp.channel_code = k.channel_code and cp.model = k.model;
 comment on view crm_v2.v_channel_economics_monthly is
-  'Grain: month x channel x attribution model. CAC = spend / attributed customers. ROAS = attributed revenue / spend (cash and contracted versions).';
+  'Grain: month x channel x attribution model. cac_media = media spend / attributed customers; cac_fully_loaded = (media spend + allocated rep pay) / attributed customers. ROAS = attributed revenue / media spend.';
 
--- 9j. Data quality checks: every row is a problem to fix.
+-- 9l. Data quality checks: every row is a problem to fix.
 create view crm_v2.v_dq_issues as
 select 'appointment_not_resolved' as issue, 'appointment' as entity, a.appointment_id as entity_id,
        'still scheduled 24h after its end time' as detail
   from crm_v2.appointments a
  where a.status = 'scheduled' and a.scheduled_end < now() - interval '24 hours'
 union all
+select 'confirmation_still_pending', 'appointment', a.appointment_id, 'call already resolved but confirmation is still pending'
+  from crm_v2.appointments a
+ where a.status <> 'scheduled' and a.confirmation_status = 'pending' and a.confirmation_requested_at is not null
+union all
 select 'won_without_contract', 'opportunity', o.opportunity_id, 'stage is won but no contract exists'
   from crm_v2.opportunities o
  where o.current_stage = 'won'
    and not exists (select 1 from crm_v2.contracts k where k.opportunity_id = o.opportunity_id)
 union all
-select 'active_contract_not_won', 'contract', k.contract_id, 'active contract on an opportunity that is not won'
+select 'paid_contract_not_won', 'contract', k.contract_id, 'active contract with a cleared payment but the opportunity is not won'
   from crm_v2.contracts k
   join crm_v2.opportunities o on o.opportunity_id = k.opportunity_id
  where k.status = 'active' and o.current_stage <> 'won'
+   and exists (select 1 from crm_v2.payments p
+                where p.contract_id = k.contract_id and p.txn_type = 'charge' and p.status = 'succeeded')
 union all
-select 'opportunity_without_touchpoint', 'opportunity', o.opportunity_id, 'no touchpoint in the 90-day attribution window'
+select 'opportunity_without_touchpoint', 'opportunity', o.opportunity_id, 'no touchpoint up to lead creation'
   from crm_v2.opportunities o
- where not exists (select 1 from crm_v2.v_attribution_touch_weights w where w.opportunity_id = o.opportunity_id)
+ where not exists (select 1 from crm_v2.v_attribution_touch_weights w
+                    where w.opportunity_id = o.opportunity_id and w.scope = 'lead')
+union all
+select 'opportunity_without_source_touch', 'opportunity', o.opportunity_id, 'source_touchpoint_id is empty (needed for the skip-setter rule)'
+  from crm_v2.opportunities o
+ where o.source_touchpoint_id is null
+union all
+select 'closer_call_without_qualification', 'appointment', a.appointment_id,
+       'closer call booked before the lead was qualified, and the lead is not eligible to skip the setter'
+  from crm_v2.appointments a
+ where a.appointment_type = 'closer_call'
+   and not exists (select 1 from crm_v2.opportunity_stage_history h
+                    where h.opportunity_id = a.opportunity_id and h.to_stage = 'qualified' and h.changed_at <= a.booked_at)
+   and not crm_v2.can_skip_setter(a.opportunity_id, a.booked_at)
 union all
 select 'host_without_role', 'appointment', a.appointment_id, 'host rep did not hold the matching role on the call date'
   from crm_v2.appointments a
@@ -1279,7 +1575,13 @@ select 'open_opportunity_without_setter', 'opportunity', o.opportunity_id, 'open
   join crm_v2.pipeline_stages s on s.stage_code = o.current_stage
  where not s.is_closed
    and not exists (select 1 from crm_v2.opportunity_assignments oa
-                    where oa.opportunity_id = o.opportunity_id and oa.role = 'setter' and oa.unassigned_at is null);
+                    where oa.opportunity_id = o.opportunity_id and oa.role = 'setter' and oa.unassigned_at is null)
+   and not crm_v2.can_skip_setter(o.opportunity_id, now())
+union all
+select 'rep_pay_not_allocated', 'month', extract(year from m.month)::bigint * 100 + extract(month from m.month)::bigint,
+       'rep pay not tied to a contract in a month with no attributed leads, so fully loaded channel CAC misses it'
+  from (select distinct month from crm_v2.v_rep_comp_monthly where contract_id is null) m
+ where not exists (select 1 from crm_v2.opportunities o where crm_v2.biz_month(o.created_at) = m.month);
 comment on view crm_v2.v_dq_issues is
   'Grain: one data quality problem. Should return zero rows on clean data.';
 
