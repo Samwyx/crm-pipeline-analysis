@@ -1,52 +1,41 @@
 # CRM Analytics v2
 
-v2 rebuilds this project as a full RevOps data model for a high-ticket sales team. Marketing brings in leads, setters qualify them and book calls, closers run the sales calls, and customers pay in full or on a payment plan.
+v2 rebuilds the CRM data model for **Nomadic Closer** (recruitment for B2B sales teams, plus B2C sales training). It follows HubSpot's layers (lifecycle, lead, deal) and the Winning by Design **bowtie**, so the funnel keeps going after the sale: onboarding, first value, retention and expansion.
 
-v1 (the files outside this folder) analyzes a public Kaggle CRM dataset. v2 is a new design in its own Postgres schema, `crm_v2`, and does not change v1.
+The model covers:
+- the full bowtie lifecycle per contact: prospect, lead, MQL, SQL, opportunity, customer, onboarding, active, expansion customer, evangelist
+- a setter-side lead pipeline and a closer-side deal pipeline, with stages that only move forward and outcomes (lost, disqualified, nurture, won) as statuses with reasons
+- setter, closer and onboarding calls: show, no-show, cancellation, canceled-by-us, confirmation and reschedule rates, booked-in-advance time, start delay, speed to lead
+- follow-ups as tasks, and follow-up effectiveness for deals awaiting a decision
+- the Nomadic Closer offer catalog and price list (job posts, admin fee, per-hire fees, closer % fees, monthly Ops systems, training programs), upsells and cross-sells on an offer ladder
+- contracts, fees, payment plans, payments, refunds and chargebacks; enrollments, job posts and placements for delivery
+- multi-touch attribution (first, last, linear, position based), CAC media only and fully loaded, ROAS, LTV, GRR and NRR
+- a timestamp and a reason on every important change, plus a full audit log
 
-## What it covers
-
-- An 11-stage pipeline with entry and exit rules, plus a timestamped history of every stage change. A deal is won only when the contract is signed and the first payment has cleared
-- Setter and closer appointments: show rate, no-show rate, cancellations by the contact vs by us, reschedules, confirmation rate (with a confirmation date on every call), show rate of confirmed vs unconfirmed calls, booked-in-advance time, start delay, speed to lead
-- A skip-setter rule: only organic search bookings, LinkedIn inbound and referrals with an intel score of 3 or 4 may go straight to a closer
-- Rep roles with start and end dates, and setter and closer ownership history
-- Marketing touchpoints with UTM fields, campaigns, daily ad spend, and four attribution models (first touch, last touch, linear, position based), crediting revenue to every touch up to the sale
-- Contracts, payment plans, installments and a payments ledger: cash collected vs contracted, collection rate, refunds, chargebacks, ROAS, LTV
-- Rep compensation (base pay, commissions, bonuses, clawbacks), so CAC is shown both media only and fully loaded
-- A reason code on every important decision, checked by the database
-- A generic audit log of every change
-
-## Status
-
-Schema only. The only rows it inserts are configuration (stages, reason codes, channels). Synthetic data comes next.
-
-All six business decisions (what counts as won, cancellations and confirmation, attribution window, fully loaded CAC, skipping the setter, time zone and currency) were made on 2026-11-29 and are recorded in `docs/decisions.md`.
+**Status: schema only.** No business data yet. Synthetic data comes next. Business decisions (and the assumptions still to confirm) are in `docs/decisions.md`.
 
 ## Folder layout
 
 ```
 v2/
-  README.md                 this file
-  schema/crm_v2.sql         full DDL: tables, triggers, configuration rows, analytics views
-  docs/data_model.md        methodology, ERD, grain of every table, design tradeoffs, metric catalog
-  docs/decisions.md         business decisions and how each one shows up in the model
-  tests/smoke_test.sql      walks two leads through the funnel (one skips the setter) and checks every view
-  tests/guardrail_tests.sh  40 cases: 37 the database must reject, 3 it must accept
+  README.md                  this file
+  schema/crm_v2.sql          the whole model: enums, 31 tables, triggers, seed config, 24 views, RLS
+  docs/data_model.md         layers, lifecycle, entities, ERD, rules, views and metric catalog
+  docs/decisions.md          every business decision with its date
+  tests/smoke_test.sql       7 customer stories through every layer, prints the main views
+  tests/guardrail_tests.sh   60 cases that must fail or must pass
 ```
 
 ## How to run the tests
 
-You need PostgreSQL 15 or newer with the btree_gist extension available (included in standard installs and on Supabase). Use an empty, throwaway database.
+You need a throwaway local Postgres 15 or newer (validated on 17). Never run these against the Supabase project.
 
-```
+```bash
 createdb crm_test
-psql -d crm_test -v ON_ERROR_STOP=1 -f schema/crm_v2.sql
-psql -d crm_test -f tests/smoke_test.sql
+psql -d crm_test -v ON_ERROR_STOP=1 -f schema/crm_v2.sql -f tests/smoke_test.sql
 PGDATABASE=crm_test bash tests/guardrail_tests.sh
 ```
 
-The smoke test runs in a transaction and rolls back, so it leaves no data. The guardrail script drops and recreates `crm_v2` for each case. "Must fail" lines should show an ERROR and "must pass" lines should show OK. Any line with FAIL means a rule is not working.
-
-## Results so far
-
-Loaded on PostgreSQL 17: 22 tables and 13 views created with no errors. The smoke test returned the expected numbers in every view with zero data quality issues, and all 40 guardrail cases behaved as expected.
+- The smoke test runs in one transaction and rolls back. `v_dq_issues` should print 0 rows.
+- The guardrail script drops and recreates `crm_v2` for each case. Every "must fail" line should show an `ERROR` and every "must pass" line should show `OK`. Any line with `FAIL` means a rule is broken.
+- Last run (Postgres 17): schema loads cleanly, smoke test passes with 0 data quality issues, guardrails 49 of 49 must-fail cases fail as expected and 11 of 11 must-pass cases pass.
