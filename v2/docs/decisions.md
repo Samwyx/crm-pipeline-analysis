@@ -2,7 +2,7 @@
 
 Business decisions for CRM Analytics v2. Each one is built into the schema, views and tests.
 
-Decisions 1 to 6 (2026-11-29) were made on the first version of the model. On 2026-12-01 the model was rebuilt on HubSpot's layers and the Winning by Design bowtie (decisions 7 to 22). Decisions 1 to 6 still hold; where their text below says "opportunity" or "stage won", read "deal" and "deal status won".
+Decisions 1 to 6 (2026-11-29) were made on the first version of the model. On 2026-12-01 the model was rebuilt on HubSpot's layers and the Winning by Design bowtie (decisions 7 to 22). On 2026-12-02 Samuel answered the open assumptions (decisions 23 to 29); rows they replace are marked superseded. Decisions 1 to 6 still hold; where their text below says "opportunity" or "stage won", read "deal" and "deal status won".
 
 | # | Date | Topic | Decision |
 |---|---|---|---|
@@ -22,12 +22,19 @@ Decisions 1 to 6 (2026-11-29) were made on the first version of the model. On 20
 | 14 | 2026-12-01 | MQL and SAL | MQL = hand-raise plus intel score 2 or more, set automatically. SAL is a timestamp only |
 | 15 | 2026-12-01 | Opportunity | Starts at the held closer call, unless the call outcome is disqualified or not interested |
 | 16 | 2026-12-01 | Awaiting decision | An opportunity with no decision within 24h of the held closer call (unless disqualified or not interested) |
-| 17 | 2026-12-01 | Enrollments and onboarding | One enrollment per won contract, with a single onboarding call that must happen within 5 days of close |
-| 18 | 2026-12-01 | Expansion deal types | `upsell` and `cross_sell`, following the offer ladder, with no time window |
+| 17 | 2026-12-01 | Enrollments and onboarding | One enrollment per won contract, with a single onboarding call. The 5-day clock now starts at the first payment (see 26) |
+| 18 | 2026-12-01 | Expansion deal types | `upsell` and `cross_sell`, following the offer ladder, with no time window. Training ladder corrected by 24 and 29 |
 | 19 | 2026-12-01 | Offer catalog | Nomadic Closer offers and prices seeded into `offers` and `offer_fee_rules` |
-| 20 | 2026-12-01 | Closer fee (assumption) | 9% of first-year comp when comp is up to $100k; 6% when above $100k and up to $300k |
+| 20 | 2026-12-01 | Closer fee (assumption) | SUPERSEDED by 23. Was: 9% or 6% of first-year comp in two comp bands |
 | 21 | 2026-12-01 | First value | Recruitment: first rep placed. Training: first payment cleared plus community join |
-| 22 | 2026-12-01 | Defaults kept | Onboarding success window 30 days (CR7); Ops systems first value = systems live; $497 to $5k is also an upsell (assumptions, to confirm) |
+| 22 | 2026-12-01 | Defaults kept | SUPERSEDED by 24, 25 and 26. Was: CR7 window 30 days; Ops first value = systems live; both training directions are upsells |
+| 23 | 2026-12-02 | Closer fee | Two plans: 9% of the closer's earnings until $100k earned, or 3% until $300k earned. Fee accrues as the closer earns; placement completed when the cap is reached |
+| 24 | 2026-12-02 | Training upsell direction | Only $497 program to $5k training is an upsell. $5k to $497 is not |
+| 25 | 2026-12-02 | Ops first value | The day the systems go live (`systems_live_at`). Confirmed |
+| 26 | 2026-12-02 | Onboarding success (CR7) | Onboarding call held within 5 days after the first payment (DFY: the $1,000 admin fee). Replaces the 30-day window |
+| 27 | 2026-12-02 | Replacement guarantee | Setters, sales managers and CSMs: 30 days. Closers: until the closer reaches the earnings cap |
+| 28 | 2026-12-02 | Sales manager hire | New hire type `sales_manager`. Fee unknown: rule seeded with a NULL amount and `price_pending` |
+| 29 | 2026-12-02 | Training student's company buys | A training student's company buying recruitment (free, DIY or DFY) or Ops systems is NEW BUSINESS, not expansion. The buyer can be a different contact |
 
 ## 1. Won = contract signed and first payment cleared
 
@@ -185,13 +192,13 @@ Lifecycle `opportunity` and `v_deal_funnel.is_opportunity` start at the first cl
 - Winning a deal creates its `enrollments` row automatically (`started_at` = won time).
 - New appointment type `onboarding_call`, attached to the enrollment.
 - Single call: only one original onboarding booking per enrollment (unique index). Reschedules chain from it.
-- Within 5 days: the original booking must be made after close and scheduled within 5 days of close (trigger). A reschedule may go past day 5, so real life can still be recorded; `v_dq_issues` flags `onboarding_call_late` and `v_bowtie_right_monthly` reports the onboarding SLA rate.
+- Within 5 days: the original booking must be made after close and scheduled within 5 days of the first payment (trigger; changed on 2026-12-02, see 26). A reschedule may go past day 5, so real life can still be recorded; `v_dq_issues` flags `onboarding_call_late` and `v_bowtie_right_monthly` reports it as CR7 (decision 26).
 
 ## 18. Upsell and cross-sell per the offer ladder, no time window (2026-12-01)
 
 - `deals.deal_type`: `new_business`, `upsell`, `cross_sell`. Expansion deals point to `parent_contract_id`.
 - An expansion deal must be for the same contact, the parent contract must be won, and the move must exist in `offer_ladder` with the same type.
-- Ladder: free job post to DIY or DFY (upsell), DIY to DFY (upsell), any recruitment offer to DFY Ops systems (cross-sell), $5k training to $497 program (upsell, Samuel), $497 program to $5k training (upsell, assumption).
+- Ladder: free job post to DIY or DFY (upsell), DIY to DFY (upsell), any recruitment offer to DFY Ops systems (cross-sell), $497 program to $5k training (upsell). Corrected on 2026-12-02: $5k to $497 is no longer an upsell (see 24), and nothing leads out of training (see 29).
 - No time window: CR9 and NRR count expansion to date. `v_contract_roots` rolls every expansion up to the original contract so it stays in the right cohort.
 - Expansion deals are not attributed to marketing and their commissions are not CAC (they are tracked as expansion cost).
 
@@ -201,8 +208,8 @@ Lifecycle `opportunity` and `v_deal_funnel.is_opportunity` start at the first cl
 |---|---|---|
 | Free job post | Recruitment, B2B | $0 per job post |
 | DIY recruitment | Recruitment, B2B | $497 per job post |
-| DFY recruitment | Recruitment, B2B | $1,000 admin fee at signing; per hire: setter $3,000, CSM $5,000, closer 9% or 6% of first-year comp (decision 20) |
-| DFY Ops systems | Operations, B2B | $5,000 per month, recurring. Sold as a cross-sell |
+| DFY recruitment | Recruitment, B2B | $1,000 admin fee at signing; per hire: setter $3,000, CSM $5,000, sales manager (price not set yet), closer plan of 9% of earnings until $100k earned or 3% until $300k earned (decision 23) |
+| DFY Ops systems | Operations, B2B | $5,000 per month, recurring. Cross-sell after recruitment; new business otherwise (decision 29) |
 | Sales training | Training, B2C | $5,000 |
 | Training program | Training, B2C | $497 |
 
@@ -213,19 +220,70 @@ Lifecycle `opportunity` and `v_deal_funnel.is_opportunity` start at the first cl
 - Won still needs the first payment cleared, except when the signing value is $0 (free job post), because there is nothing to pay. The contract still needs its signing fee row.
 - New tables `job_posts` and `placements` for recruitment delivery.
 
-## 20. Closer placement fee: assumption to confirm (2026-12-01)
+## 20. Closer placement fee: assumption (2026-12-01), SUPERSEDED by 23
 
-Samuel said: "a closer which we charge 9% capped at $100k or 6% capped at $300k". Our reading: the fee is a percentage of the closer's first-year compensation; 9% when that comp is up to $100k, 6% when it is above $100k and up to $300k. Seeded as two bands with no overlap. A closer above $300k has no fee rule and the fee insert fails. **Flagged to Samuel to confirm.**
+Samuel said: "a closer which we charge 9% capped at $100k or 6% capped at $300k". Our reading: the fee is a percentage of the closer's first-year compensation; 9% when that comp is up to $100k, 6% when it is above $100k and up to $300k. Seeded as two bands with no overlap. A closer above $300k had no fee rule and the fee insert failed. **Corrected on 2026-12-02 (decision 23): the fee is on earnings as they accrue, not on first-year comp, the second plan is 3% (not 6%), and the "no rule above $300k" assumption is removed.**
 
 ## 21. First value (2026-12-01)
 
 - Recruitment offers (free, DIY, DFY): first value = first rep placed (`placements.placed_at`).
 - Training offers ($5k and $497): first value is immediate, at first payment cleared plus community join (`enrollments.community_joined_at`), the later of the two.
-- Used by lifecycle `active`, time to first value and CR7 (`v_enrollment_health`).
+- Used by lifecycle `active` and time to first value (`v_enrollment_health`). CR7 now uses the onboarding call (decision 26).
 
-## 22. Defaults and assumptions still open (2026-12-01)
+## 22. Defaults and assumptions (2026-12-01), mostly SUPERSEDED on 2026-12-02
 
-- **CR7 window**: onboarding success = first value within 30 days of close (default from the proposal). It may be too short for recruitment, where the first placement can take longer. `reached_first_value_rate` (no window) is shown next to it.
-- **Ops systems first value**: not defined by Samuel. Assumed `enrollments.systems_live_at` (systems handed over and live).
-- **$497 to $5k**: counted as an upsell too (Samuel only named $5k to $497).
+- **CR7 window** (superseded by 26): onboarding success = first value within 30 days of close (default from the proposal). It may be too short for recruitment, where the first placement can take longer. `reached_first_value_rate` (no window) is shown next to it.
+- **Ops systems first value** (confirmed by 25): not defined by Samuel at the time. Assumed `enrollments.systems_live_at` (systems handed over and live).
+- **$497 to $5k** (corrected by 24): counted as an upsell too. Samuel then said only $497 to $5k is an upsell; $5k to $497 was wrong.
 - **Ops months after the first**: counted as usage expansion in NRR, like extra hires. An MRR-style retention view for Ops could be added later.
+
+## 23. Closer fee: two plans on accrued earnings (2026-12-02)
+
+Samuel corrected decision 20: "9% capped at $100k" and "3% capped at $300k" (not 6%). The fee is a percentage of the placed closer's earnings as they accrue, not of first-year comp. A closer can reach the cap within a month. The placement is completed once the closer's earnings reach the cap.
+
+**In the model.**
+- Fee rules `dfy_closer_plan_9pct` (rate 0.09, `earnings_cap` 100,000) and `dfy_closer_plan_3pct` (rate 0.03, `earnings_cap` 300,000). Both fees top out at $9,000. The old comp band columns are gone and there is no "comp" wording left.
+- `placements.fee_rule_id` stores the plan chosen for a closer (required for closers on DFY).
+- New append-only table `closer_earnings`: one row per earnings report (amount, `earned_at`). A trigger sets `counted_amount` (the part under the cap), `cumulative_counted` and `accrued_fee` = rate x counted earnings (difference of rounded totals, so the fee rows add up exactly to rate x cap). Earnings after the cap are refused.
+- Each earnings row creates its own `contract_fees` row automatically (linked by `closer_earning_id`). Closer fees cannot be typed by hand.
+- `placements.completed_at` is set by the trigger when cumulative earnings reach the cap. It cannot be typed.
+- `v_placements` shows earnings toward the cap, the fee accrued, the max fee, completion and days to complete.
+- Assumption to confirm: if a closer is replaced under the guarantee, the replacement continues the same plan and cap (earnings of the chain are added up), so the customer never pays more than rate x cap per closer seat.
+
+## 24. Training upsell direction (2026-12-02)
+
+Only $497 program to $5k training is an upsell. $5k to $497 is not, so that ladder row was removed. A $497 purchase after the $5k training is new business (it needs its own qualified lead).
+
+## 25. Ops systems first value (2026-12-02)
+
+Confirmed: first value for DFY Ops systems is the day the systems go live (`enrollments.systems_live_at`).
+
+## 26. Onboarding success (CR7) within 5 days of the first payment (2026-12-02)
+
+- The onboarding call must happen within the first 5 days after the $1,000 admin fee is paid. This replaces the 30-day first value window.
+- `crm_v2.onboarding_anchor()` = first succeeded charge on the contract (the admin fee for DFY). For $0 offers (free job post) it falls back to close time.
+- The booking trigger checks the original onboarding booking against this anchor. `v_enrollment_health.onboarding_within_5d` and `days_to_onboarding_call` are measured from it, `v_bowtie_right_monthly.cr7_onboarding_success` = onboarding calls held within 5 days / customers, and `v_dq_issues.onboarding_call_late` uses it too.
+- `first_value_within_30d` and `activated_within_30d` were removed. `reached_first_value_rate` and median days to first value stay as delivery metrics.
+- Assumption to confirm: the same anchor (first cleared payment) is used for every offer, not only DFY.
+
+## 27. Replacement guarantee (2026-12-02)
+
+- Setters, sales managers and CSMs: 30-day replacement guarantee from `placed_at`.
+- Closers: guarantee until the closer reaches the plan cap. After the cap (`completed_at` set), no replacement.
+- `placements` gets `ended_at` and `end_reason_code` (new reason category `placement_end`: `pe_quit`, `pe_let_go`, `pe_no_start`) and `replaces_placement_id` (one replacement per placement). A trigger checks the guarantee: same contract and role, the replaced rep left first, non-closers left within 30 days of placement, closers had not reached the cap.
+- A replacement is not charged a new hire fee (the fee trigger refuses it). `v_placements` shows `guarantee_ends_at`, `guarantee_active`, `left_under_guarantee` and `was_replaced`; `v_dq_issues.replacement_owed` flags reps that left under guarantee without a replacement.
+- Assumption to confirm: the guarantee rules apply to placements on any recruitment offer, not only DFY.
+
+## 28. Sales manager hire type (2026-12-02)
+
+`hire_role` now includes `sales_manager`. Its fee is unknown, so rule `dfy_hire_sales_manager` is seeded with amount NULL and `price_pending = true`. No fee can be charged against it (the trigger refuses it), and `v_dq_issues.hire_fee_price_pending` flags each sales manager placement until the price is set. Nothing was invented.
+
+## 29. A training student's company buying is new business (2026-12-02)
+
+Samuel: if a training (B2C) student's company buys recruitment (free, DIY or DFY) or DFY Ops systems, it is NEW BUSINESS, not a cross-sell. The buyer is often not the student but the owner or a manager.
+
+**In the model.**
+- The offer ladder has no path out of training. On top of that, the deal trigger refuses any upsell or cross-sell from a training contract to a recruitment or Ops offer, with a message that says to create a new lead.
+- The company buyer is their own contact with their own lead and `new_business` deal (the deal contact must match the lead contact, so the buyer can be different from the student).
+- New column `leads.sourced_from_contract_id` links that lead to the student's training contract. It must point to a training contract signed before the lead, and the lead must be for recruitment or operations. `v_lead_funnel.sourced_from_training` reports these leads; they count as new customers in CAC and new business in the bowtie, not as expansion.
+- If the student referred the buyer, a `referral` touch from the student also makes the student an evangelist (decision 13).

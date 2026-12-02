@@ -13,7 +13,8 @@
 --   Deal       closer side, stored on deals + deal_history
 --              stages: closer_booked > closer_held > contract_signed
 --              status: open, won, lost
---   Delivery   enrollments (one per won contract), job_posts, placements
+--   Delivery   enrollments (one per won contract), job_posts, placements,
+--              closer_earnings (closer fee accrues until the plan cap)
 --   Activities outreach_attempts, appointments, tasks (follow-ups)
 --   Money      offers, offer_fee_rules, offer_ladder, contracts, contract_fees,
 --              payment_plans, installments, payments, rep_compensation
@@ -27,7 +28,7 @@
 --   5. Deal layer (deals, deal_history)
 --   6. Activities (outreach_attempts, appointments, tasks)
 --   7. Money (contracts, contract_fees, payment_plans, installments, payments, rep_compensation)
---   8. Delivery (enrollments, job_posts, placements)
+--   8. Delivery (enrollments, job_posts, placements, closer_earnings)
 --   9. Audit (generic append-only change log)
 --  10. Functions and triggers
 --  11. Seed rows for configuration tables (stages, reasons, channels, the
@@ -76,7 +77,7 @@ create type crm_v2.task_status         as enum ('open', 'completed', 'canceled')
 create type crm_v2.comp_type           as enum ('base_pay', 'commission', 'bonus', 'clawback');
 create type crm_v2.business_line       as enum ('recruitment', 'operations', 'training');
 create type crm_v2.fee_type            as enum ('signing_flat', 'per_job_post', 'per_hire_flat', 'per_hire_percent', 'monthly_recurring');
-create type crm_v2.hire_role           as enum ('setter', 'closer', 'csm');
+create type crm_v2.hire_role           as enum ('setter', 'closer', 'csm', 'sales_manager');
 create type crm_v2.enrollment_status   as enum ('active', 'paused', 'completed', 'churned');
 create type crm_v2.reason_category     as enum (
   'disqualification',      -- the lead or deal does not fit (budget, ICP, spam...)
@@ -96,7 +97,8 @@ create type crm_v2.reason_category     as enum (
   'contract_cancellation', -- signed contract canceled or defaulted
   'clawback',              -- commission taken back from a rep
   'enrollment_pause',
-  'enrollment_churn'       -- customer left the program or service
+  'enrollment_churn',      -- customer left the program or service
+  'placement_end'          -- a placed rep left the customer (may trigger a replacement)
 );
 create type crm_v2.payment_txn_type    as enum ('charge', 'refund', 'chargeback', 'chargeback_reversal');
 create type crm_v2.payment_txn_status  as enum ('pending', 'succeeded', 'failed');
@@ -198,28 +200,25 @@ create table crm_v2.offer_fee_rules (
   fee_type        crm_v2.fee_type not null,
   hire_role       crm_v2.hire_role,          -- per-hire fees only
   amount          numeric(12,2),             -- flat fees (0 allowed: free job post)
-  percent_rate    numeric(6,4),              -- per_hire_percent only, 0.09 = 9%
-  comp_min_excl   numeric(12,2),             -- per_hire_percent band: first-year comp > comp_min_excl
-  comp_max_incl   numeric(12,2),             -- ... and <= comp_max_incl
+  percent_rate    numeric(6,4),              -- per_hire_percent only, 0.09 = 9% of the placed closer's earnings
+  earnings_cap    numeric(12,2),             -- per_hire_percent only: the fee accrues until the closer's cumulative earnings reach this cap
+  price_pending   boolean not null default false,  -- true = the fee exists but its price is not known yet (amount stays null)
   description     text not null,
   created_at      timestamptz not null default now(),
   updated_at      timestamptz not null default now(),
   constraint fee_shape check (
        (fee_type in ('signing_flat', 'per_job_post', 'monthly_recurring')
-          and amount >= 0 and hire_role is null and percent_rate is null and comp_min_excl is null and comp_max_incl is null)
+          and amount >= 0 and not price_pending and hire_role is null and percent_rate is null and earnings_cap is null)
     or (fee_type = 'per_hire_flat'
-          and amount >= 0 and hire_role is not null and percent_rate is null and comp_min_excl is null and comp_max_incl is null)
+          and hire_role is not null and percent_rate is null and earnings_cap is null
+          and ((amount >= 0 and not price_pending) or (amount is null and price_pending)))
     or (fee_type = 'per_hire_percent'
-          and amount is null and hire_role is not null and percent_rate > 0 and percent_rate < 1
-          and comp_min_excl >= 0 and comp_max_incl > comp_min_excl)),
-  -- percent bands for the same role cannot overlap
-  constraint no_overlapping_band exclude using gist (
-    offer_id with =, hire_role with =,
-    numrange(comp_min_excl, comp_max_incl, '(]') with &&) where (fee_type = 'per_hire_percent')
+          and amount is null and not price_pending and hire_role = 'closer'
+          and percent_rate > 0 and percent_rate < 1 and earnings_cap > 0))
 );
 create index on crm_v2.offer_fee_rules (offer_id, fee_type);
 comment on table crm_v2.offer_fee_rules is
-  'Price list. Grain: one fee an offer can charge. signing_flat = charged once at signing; per_job_post = each job post; per_hire_flat / per_hire_percent = each placement; monthly_recurring = each billing month.';
+  'Price list. Grain: one fee an offer can charge. signing_flat = charged once at signing; per_job_post = each job post; per_hire_flat = each placement; per_hire_percent = a closer plan: percent_rate of the closer''s earnings as they accrue, until cumulative earnings reach earnings_cap; monthly_recurring = each billing month. price_pending = price not decided yet (no fee can be charged).';
 
 -- The offer ladder: which purchase after which counts as upsell or cross-sell.
 create table crm_v2.offer_ladder (
@@ -233,7 +232,7 @@ create table crm_v2.offer_ladder (
   constraint ladder_moves check (from_offer_id <> to_offer_id)
 );
 comment on table crm_v2.offer_ladder is
-  'Allowed expansion paths. Grain: from offer x to offer. An upsell or cross-sell deal must follow a row here, starting from an offer the customer already bought. No time window.';
+  'Allowed expansion paths. Grain: from offer x to offer. An upsell or cross-sell deal must follow a row here, starting from an offer the customer already bought. No time window. Training has one upsell ($497 to $5k). There is no path out of training: a student''s company buying recruitment or Ops is new business (decision 2026-12-02).';
 
 -- =============================================================================
 -- 2. PEOPLE
@@ -381,6 +380,11 @@ create table crm_v2.leads (
   status                crm_v2.lead_status not null default 'open',
   last_changed_at       timestamptz,                           -- time of the latest lead_history row
   nurture_until         date,                                  -- when to re-engage a nurture lead
+  -- Set when a training student's company comes in for recruitment or Ops
+  -- (decision 2026-12-02). That purchase is NEW BUSINESS, not a cross-sell, and
+  -- the buyer (owner or manager) is often a different contact from the student.
+  -- Points to the student's training contract, for "sourced from training" reporting.
+  sourced_from_contract_id bigint,
   created_row_at        timestamptz not null default now(),
   updated_at            timestamptz not null default now(),
   constraint intel_pair       check ((intel_score is null) = (intel_scored_at is null)),
@@ -635,6 +639,8 @@ comment on table crm_v2.contracts is
 
 alter table crm_v2.deals
   add constraint deals_parent_contract_fk foreign key (parent_contract_id) references crm_v2.contracts;
+alter table crm_v2.leads
+  add constraint leads_sourced_from_contract_fk foreign key (sourced_from_contract_id) references crm_v2.contracts;
 
 -- Everything a customer owes, priced by a fee rule.
 create table crm_v2.contract_fees (
@@ -643,7 +649,8 @@ create table crm_v2.contract_fees (
   fee_rule_id           bigint not null references crm_v2.offer_fee_rules,
   incurred_at           timestamptz not null,       -- when the fee became owed
   job_post_id           bigint unique,              -- per_job_post fees (FK below)
-  placement_id          bigint unique,              -- per_hire fees (FK below)
+  placement_id          bigint,                     -- per_hire fees (FK below)
+  closer_earning_id     bigint unique,              -- per_hire_percent fees: the earnings report that accrued it (FK below)
   billing_month         date,                       -- monthly_recurring fees: first day of the billed month
   list_amount           numeric(12,2) not null check (list_amount >= 0),   -- checked against the fee rule
   discount_amount       numeric(12,2) not null default 0 check (discount_amount >= 0),
@@ -657,6 +664,9 @@ create table crm_v2.contract_fees (
   unique (contract_id, billing_month)
 );
 create index on crm_v2.contract_fees (contract_id, incurred_at);
+-- a flat hire fee is charged once per placement; closer % fees accrue once per earnings report
+create unique index one_flat_fee_per_placement on crm_v2.contract_fees (placement_id)
+  where placement_id is not null and closer_earning_id is null;
 comment on table crm_v2.contract_fees is
   'What the customer owes. Grain: one fee (signing fee, job post, hire, or billing month). Fees incurred at signing = committed revenue; fees incurred later = usage expansion (more hires, more job posts, more months).';
 
@@ -770,7 +780,7 @@ create table crm_v2.enrollments (
   offer_id               bigint not null references crm_v2.offers,
   started_at             timestamptz not null,       -- = won_at (lifecycle: customer and onboarding entry)
   community_joined_at    timestamptz,                -- training offers: joined the community (first value with first payment)
-  systems_live_at        timestamptz,                -- Ops systems: systems handed over and live (assumed first value, see decisions.md)
+  systems_live_at        timestamptz,                -- Ops systems: the day the systems go live (first value)
   status                 crm_v2.enrollment_status not null default 'active',
   status_changed_at      timestamptz,
   status_reason_code     text references crm_v2.reason_codes,
@@ -786,7 +796,7 @@ create table crm_v2.enrollments (
 create index on crm_v2.enrollments (contact_id);
 create index on crm_v2.enrollments (status);
 comment on table crm_v2.enrollments is
-  'Delivery record for a won contract. Grain: contract. First value: recruitment = first placement; training = first cleared payment plus community join; Ops systems = systems live (assumption). Onboarding call must be held within 5 days of started_at.';
+  'Delivery record for a won contract. Grain: contract. First value: recruitment = first placement; training = first cleared payment plus community join; Ops systems = systems live. Onboarding call must be held within 5 days after the first payment clears (for DFY: the $1,000 admin fee).';
 
 alter table crm_v2.appointments
   add constraint appointments_enrollment_fk foreign key (enrollment_id) references crm_v2.enrollments;
@@ -808,26 +818,54 @@ create index on crm_v2.job_posts (contract_id, published_at);
 comment on table crm_v2.job_posts is
   'Recruitment job posts. Grain: one post. Free and DIY offers charge per post (free = $0); DFY posts are covered by the per-hire fees.';
 
--- A rep (setter, closer or CSM) placed with a recruitment customer.
+-- A rep (setter, closer, CSM or sales manager) placed with a recruitment customer.
 create table crm_v2.placements (
-  placement_id          bigint generated always as identity primary key,
-  contract_id           bigint not null references crm_v2.contracts,
-  job_post_id           bigint references crm_v2.job_posts,
-  hire_role             crm_v2.hire_role not null,
-  candidate_name        text not null,
-  first_year_comp       numeric(12,2) check (first_year_comp > 0),   -- needed for closer % fees
-  placed_at             timestamptz not null,                        -- first value for recruitment offers
-  created_at            timestamptz not null default now(),
-  updated_at            timestamptz not null default now(),
-  constraint closer_has_comp check (hire_role <> 'closer' or first_year_comp is not null)
+  placement_id            bigint generated always as identity primary key,
+  contract_id             bigint not null references crm_v2.contracts,
+  job_post_id             bigint references crm_v2.job_posts,
+  hire_role               crm_v2.hire_role not null,
+  candidate_name          text not null,
+  fee_rule_id             bigint references crm_v2.offer_fee_rules,   -- closers on DFY: the % plan chosen (9% to $100k or 3% to $300k)
+  placed_at               timestamptz not null,                       -- first value for recruitment offers
+  replaces_placement_id   bigint unique references crm_v2.placements, -- set when this hire replaces one under guarantee
+  root_placement_id       bigint not null,                            -- first placement of the replacement chain (set by trigger)
+  completed_at            timestamptz,                                -- closers: when cumulative earnings reached the plan cap (set by trigger)
+  ended_at                timestamptz,                                -- the placed rep left the customer
+  end_reason_code         text references crm_v2.reason_codes,
+  created_at              timestamptz not null default now(),
+  updated_at              timestamptz not null default now(),
+  constraint completed_only_closers check (completed_at is null or hire_role = 'closer'),
+  constraint completed_after_placed check (completed_at is null or completed_at >= placed_at),
+  constraint ended_has_reason       check ((ended_at is null) = (end_reason_code is null)),
+  constraint ended_after_placed     check (ended_at is null or ended_at >= placed_at),
+  constraint plan_only_closers      check (fee_rule_id is null or hire_role = 'closer')
 );
 create index on crm_v2.placements (contract_id, placed_at);
+create index on crm_v2.placements (root_placement_id);
 comment on table crm_v2.placements is
-  'Hires made for a recruitment customer. Grain: one placed rep. First placement = time to first value for Free, DIY and DFY recruitment.';
+  'Hires made for a recruitment customer. Grain: one placed rep. First placement = time to first value. Replacement guarantee: setters, CSMs and sales managers 30 days from placed_at; closers until the placement is completed (earnings reached the cap). A replacement points to the placement it replaces and pays no new hire fee.';
+
+-- Closer earnings, reported as they accrue. Each report accrues the % fee
+-- until cumulative earnings (across the replacement chain) reach the plan cap.
+create table crm_v2.closer_earnings (
+  closer_earning_id     bigint generated always as identity primary key,
+  placement_id          bigint not null references crm_v2.placements,
+  earned_at             timestamptz not null,             -- when the closer earned it (commission paid date)
+  amount                numeric(12,2) not null check (amount > 0),
+  counted_amount        numeric(12,2) not null default 0, -- part of amount that counts toward the cap (set by trigger)
+  cumulative_counted    numeric(12,2) not null default 0, -- counted earnings of the chain after this row (set by trigger)
+  accrued_fee           numeric(12,2) not null default 0, -- fee accrued by this row (set by trigger)
+  source                text,                             -- how we learned it (customer report, payroll export...)
+  created_at            timestamptz not null default now()
+);
+create index on crm_v2.closer_earnings (placement_id, earned_at);
+comment on table crm_v2.closer_earnings is
+  'Append-only. Grain: one earnings report for a placed closer. The trigger computes the part counted toward the cap, the fee accrued (a contract_fees row is created automatically) and completes the placement when the cap is reached.';
 
 alter table crm_v2.contract_fees
   add constraint contract_fees_job_post_fk  foreign key (job_post_id)  references crm_v2.job_posts,
-  add constraint contract_fees_placement_fk foreign key (placement_id) references crm_v2.placements;
+  add constraint contract_fees_placement_fk foreign key (placement_id) references crm_v2.placements,
+  add constraint contract_fees_earning_fk   foreign key (closer_earning_id) references crm_v2.closer_earnings;
 
 -- =============================================================================
 -- 9. AUDIT
@@ -952,9 +990,24 @@ begin
     end if;
     new.last_changed_at := new.created_at;
   else
+    if new.sourced_from_contract_id is distinct from old.sourced_from_contract_id then
+      raise exception 'leads.sourced_from_contract_id is fixed after creation';
+    end if;
     if (new.current_stage, new.status, new.last_changed_at) is distinct from (old.current_stage, old.status, old.last_changed_at)
        and coalesce(current_setting('crm_v2.history_sync', true), 'off') <> 'on' then
       raise exception 'change lead stage or status by inserting into crm_v2.lead_history, not by updating leads';
+    end if;
+  end if;
+
+  if tg_op = 'INSERT' and new.sourced_from_contract_id is not null then
+    if new.business_line = 'training' then
+      raise exception 'sourced_from_contract_id is for company leads (recruitment or operations), not training leads';
+    end if;
+    if not exists (select 1 from crm_v2.contracts k
+                     join crm_v2.offers o on o.offer_id = k.offer_id
+                    where k.contract_id = new.sourced_from_contract_id
+                      and o.business_line = 'training' and k.signed_at <= new.created_at) then
+      raise exception 'sourced_from_contract_id must be a training contract signed before the lead was created';
     end if;
   end if;
 
@@ -1115,6 +1168,12 @@ begin
     if v_parent.contact_id <> new.contact_id then
       raise exception 'an expansion deal must belong to the same contact as its parent contract';
     end if;
+    -- Decision 2026-12-02: a training student's company buying recruitment or
+    -- Ops is new business (new lead, often a different buyer), never expansion.
+    if (select business_line from crm_v2.offers where offer_id = v_parent.offer_id) = 'training'
+       and (select business_line from crm_v2.offers where offer_id = new.offer_id) <> 'training' then
+      raise exception 'a training customer''s company buying recruitment or Ops is new business: create a lead (sourced_from_contract_id = %) and a new_business deal', new.parent_contract_id;
+    end if;
     if v_parent.parent_deal_status <> 'won' or v_parent.signed_at > new.created_at then
       raise exception 'an expansion deal needs a won parent contract signed before the deal is created';
     end if;
@@ -1266,6 +1325,7 @@ declare
   v_r     crm_v2.offer_fee_rules%rowtype;
   v_jp    crm_v2.job_posts%rowtype;
   v_p     crm_v2.placements%rowtype;
+  v_e     crm_v2.closer_earnings%rowtype;
   v_list  numeric(12,2);
 begin
   select * into v_k from crm_v2.contracts where contract_id = new.contract_id;
@@ -1277,8 +1337,12 @@ begin
 
   if (v_r.fee_type = 'per_job_post') <> (new.job_post_id is not null)
      or (v_r.fee_type in ('per_hire_flat', 'per_hire_percent')) <> (new.placement_id is not null)
+     or (v_r.fee_type = 'per_hire_percent') <> (new.closer_earning_id is not null)
      or (v_r.fee_type = 'monthly_recurring') <> (new.billing_month is not null) then
-    raise exception 'fee % (%) has the wrong links: job posts need job_post_id, hires need placement_id, monthly fees need billing_month', v_r.fee_code, v_r.fee_type;
+    raise exception 'fee % (%) has the wrong links: job posts need job_post_id, hires need placement_id, closer %% fees need closer_earning_id, monthly fees need billing_month', v_r.fee_code, v_r.fee_type;
+  end if;
+  if v_r.price_pending then
+    raise exception 'fee % has no price yet (price_pending); it cannot be charged', v_r.fee_code;
   end if;
 
   case v_r.fee_type
@@ -1297,19 +1361,23 @@ begin
         raise exception 'job post fee must use a job post of the same contract, incurred when it is published';
       end if;
       v_list := v_r.amount;
-    when 'per_hire_flat', 'per_hire_percent' then
+    when 'per_hire_flat' then
       select * into v_p from crm_v2.placements where placement_id = new.placement_id;
       if v_p.contract_id <> new.contract_id or new.incurred_at <> v_p.placed_at or v_p.hire_role <> v_r.hire_role then
         raise exception 'hire fee % must use a % placement of the same contract, incurred when placed', v_r.fee_code, v_r.hire_role;
       end if;
-      if v_r.fee_type = 'per_hire_percent' then
-        if not (v_p.first_year_comp > v_r.comp_min_excl and v_p.first_year_comp <= v_r.comp_max_incl) then
-          raise exception 'first-year comp % is outside the band (%, %] of fee %', v_p.first_year_comp, v_r.comp_min_excl, v_r.comp_max_incl, v_r.fee_code;
-        end if;
-        v_list := round(v_p.first_year_comp * v_r.percent_rate, 2);
-      else
-        v_list := v_r.amount;
+      if v_p.replaces_placement_id is not null then
+        raise exception 'placement % is a guarantee replacement; it is not charged again', v_p.placement_id;
       end if;
+      v_list := v_r.amount;
+    when 'per_hire_percent' then
+      select * into v_p from crm_v2.placements where placement_id = new.placement_id;
+      select * into v_e from crm_v2.closer_earnings where closer_earning_id = new.closer_earning_id;
+      if v_p.contract_id <> new.contract_id or v_e.placement_id <> new.placement_id
+         or v_p.fee_rule_id <> new.fee_rule_id or new.incurred_at <> v_e.earned_at then
+        raise exception 'closer fee % must follow an earnings report of the same placement and plan, incurred when earned', v_r.fee_code;
+      end if;
+      v_list := v_e.accrued_fee;
     when 'monthly_recurring' then
       if new.incurred_at < v_k.signed_at then
         raise exception 'monthly fee before signing';
@@ -1322,6 +1390,128 @@ begin
   end if;
   return new;
 end $$;
+
+-- Placement rules: closer plan, replacement guarantee, end reasons, completion.
+--   Guarantee (decision 2026-12-02): setters, CSMs and sales managers 30 days
+--   from placed_at; closers until the placement is completed (cap reached).
+create function crm_v2.check_placement(p_new crm_v2.placements, p_old crm_v2.placements, p_op text)
+returns void language plpgsql as $$
+declare
+  v_offer   bigint;
+  v_has_pct boolean;
+  v_prev    crm_v2.placements%rowtype;
+  v_rule    crm_v2.offer_fee_rules%rowtype;
+begin
+  select offer_id into v_offer from crm_v2.contracts where contract_id = p_new.contract_id;
+  v_has_pct := exists (select 1 from crm_v2.offer_fee_rules where offer_id = v_offer and fee_type = 'per_hire_percent');
+
+  perform crm_v2.assert_reason(p_new.end_reason_code, '{placement_end}', 'placements.end_reason_code');
+
+  if p_op = 'UPDATE' then
+    if p_new.completed_at is distinct from p_old.completed_at
+       and coalesce(current_setting('crm_v2.history_sync', true), 'off') <> 'on' then
+      raise exception 'placements.completed_at is set by closer_earnings, not by hand';
+    end if;
+    if (p_new.root_placement_id, p_new.replaces_placement_id, p_new.fee_rule_id, p_new.hire_role)
+       is distinct from (p_old.root_placement_id, p_old.replaces_placement_id, p_old.fee_rule_id, p_old.hire_role) then
+      raise exception 'role, plan and replacement links of a placement are fixed';
+    end if;
+    return;
+  end if;
+
+  if p_new.completed_at is not null then
+    raise exception 'placements.completed_at is set by closer_earnings, not by hand';
+  end if;
+
+  if p_new.replaces_placement_id is not null then
+    select * into v_prev from crm_v2.placements where placement_id = p_new.replaces_placement_id;
+    if v_prev.contract_id <> p_new.contract_id or v_prev.hire_role <> p_new.hire_role then
+      raise exception 'a replacement must be for the same contract and role';
+    end if;
+    if v_prev.ended_at is null or p_new.placed_at < v_prev.ended_at then
+      raise exception 'a replacement needs the replaced rep to have left first';
+    end if;
+    if v_prev.hire_role = 'closer' and v_prev.completed_at is not null then
+      raise exception 'closer placement % already reached its cap; no replacement guarantee', v_prev.placement_id;
+    end if;
+    if v_prev.hire_role <> 'closer' and v_prev.ended_at > v_prev.placed_at + interval '30 days' then
+      raise exception 'the 30-day replacement guarantee of placement % had expired when the rep left', v_prev.placement_id;
+    end if;
+    if p_new.fee_rule_id is not null and p_new.fee_rule_id is distinct from v_prev.fee_rule_id then
+      raise exception 'a replacement closer keeps the plan of the placement it replaces';
+    end if;
+  elsif p_new.hire_role = 'closer' and v_has_pct then
+    select * into v_rule from crm_v2.offer_fee_rules where fee_rule_id = p_new.fee_rule_id;
+    if v_rule.fee_rule_id is null or v_rule.offer_id <> v_offer or v_rule.fee_type <> 'per_hire_percent' then
+      raise exception 'a closer placed on this offer needs a %% plan (fee_rule_id of a per_hire_percent rule of the offer)';
+    end if;
+  elsif p_new.fee_rule_id is not null then
+    raise exception 'fee_rule_id is only for closers on offers with %% plans';
+  end if;
+end $$;
+
+-- Closer earnings: count toward the cap of the replacement chain, accrue the fee.
+create function crm_v2.trg_closer_earnings_before() returns trigger
+language plpgsql as $$
+declare
+  v_p     crm_v2.placements%rowtype;
+  v_r     crm_v2.offer_fee_rules%rowtype;
+  v_prev  numeric(12,2);
+  v_last  timestamptz;
+begin
+  select * into v_p from crm_v2.placements where placement_id = new.placement_id for update;
+  select * into v_r from crm_v2.offer_fee_rules where fee_rule_id = v_p.fee_rule_id;
+  if v_p.hire_role <> 'closer' or v_r.fee_rule_id is null then
+    raise exception 'earnings are only tracked for closers placed on a %% plan';
+  end if;
+  if new.earned_at < v_p.placed_at or (v_p.ended_at is not null and new.earned_at > v_p.ended_at) then
+    raise exception 'earnings must fall between placed_at and ended_at of placement %', v_p.placement_id;
+  end if;
+  select coalesce(sum(e.counted_amount), 0), max(e.earned_at) into v_prev, v_last
+    from crm_v2.closer_earnings e
+    join crm_v2.placements p on p.placement_id = e.placement_id
+   where p.root_placement_id = v_p.root_placement_id;
+  if v_prev >= v_r.earnings_cap then
+    raise exception 'placement % already reached its cap of %', v_p.placement_id, v_r.earnings_cap;
+  end if;
+  if new.earned_at < v_last then
+    raise exception 'earnings must be reported in time order';
+  end if;
+  new.counted_amount     := least(new.amount, v_r.earnings_cap - v_prev);
+  new.cumulative_counted := v_prev + new.counted_amount;
+  -- difference of rounded totals, so the fees add up exactly to rate x cap
+  new.accrued_fee        := round(new.cumulative_counted * v_r.percent_rate, 2) - round(v_prev * v_r.percent_rate, 2);
+  return new;
+end $$;
+
+create function crm_v2.trg_closer_earnings_after() returns trigger
+language plpgsql as $$
+declare
+  v_p  crm_v2.placements%rowtype;
+  v_r  crm_v2.offer_fee_rules%rowtype;
+begin
+  select * into v_p from crm_v2.placements where placement_id = new.placement_id;
+  select * into v_r from crm_v2.offer_fee_rules where fee_rule_id = v_p.fee_rule_id;
+  insert into crm_v2.contract_fees (contract_id, fee_rule_id, incurred_at, placement_id, closer_earning_id, list_amount)
+  values (v_p.contract_id, v_p.fee_rule_id, new.earned_at, v_p.placement_id, new.closer_earning_id, new.accrued_fee);
+  if new.cumulative_counted >= v_r.earnings_cap then
+    perform set_config('crm_v2.history_sync', 'on', true);
+    update crm_v2.placements set completed_at = new.earned_at where placement_id = v_p.placement_id;
+    perform set_config('crm_v2.history_sync', 'off', true);
+  end if;
+  return null;
+end $$;
+
+-- First payment cleared on a contract (for DFY: the $1,000 admin fee). The
+-- onboarding clock starts here; $0 contracts start at close.
+create function crm_v2.onboarding_anchor(p_contract_id bigint, p_started_at timestamptz)
+returns timestamptz language sql stable as $$
+  select coalesce((select min(resolved_at) from crm_v2.payments
+                    where contract_id = p_contract_id and txn_type = 'charge' and status = 'succeeded'),
+                  p_started_at)
+$$;
+comment on function crm_v2.onboarding_anchor(bigint, timestamptz) is
+  'Start of the 5-day onboarding window: first cleared payment of the contract (the $1,000 admin fee for DFY); close time when nothing is paid ($0 offers).';
 
 create function crm_v2.trg_delivery_before() returns trigger
 language plpgsql as $$
@@ -1338,6 +1528,15 @@ begin
          select 1 from crm_v2.job_posts where job_post_id = new.job_post_id
             and contract_id = new.contract_id and hire_role = new.hire_role and published_at <= new.placed_at) then
       raise exception 'placement job post must be an earlier post of the same contract and role';
+    end if;
+    perform crm_v2.check_placement(new, old, tg_op);
+    if tg_op = 'INSERT' then
+      new.root_placement_id := coalesce(
+        (select root_placement_id from crm_v2.placements where placement_id = new.replaces_placement_id),
+        new.placement_id);
+      if new.replaces_placement_id is not null and new.fee_rule_id is null then
+        new.fee_rule_id := (select fee_rule_id from crm_v2.placements where placement_id = new.replaces_placement_id);
+      end if;
     end if;
   end if;
   return new;
@@ -1358,7 +1557,6 @@ create function crm_v2.trg_validate_reasons() returns trigger
 language plpgsql as $$
 declare
   v_prev  record;
-  v_start timestamptz;
 begin
   if tg_table_name = 'appointments' then
     perform crm_v2.assert_reason(new.status_reason_code,
@@ -1378,11 +1576,13 @@ begin
         raise exception 'rescheduled_from must point to a rescheduled appointment of the same record and type';
       end if;
     end if;
-    -- Onboarding: the first booking must be scheduled within 5 days of close.
+    -- Onboarding: the first booking must be made after close and scheduled
+    -- within 5 days after the first payment cleared (DFY: the $1,000 admin fee).
     if tg_op = 'INSERT' and new.appointment_type = 'onboarding_call' and new.rescheduled_from_appointment_id is null then
-      select started_at into v_start from crm_v2.enrollments where enrollment_id = new.enrollment_id;
-      if new.scheduled_start > v_start + interval '5 days' or new.booked_at < v_start then
-        raise exception 'the onboarding call must be booked after close and scheduled within 5 days of it (close %, scheduled %)', v_start, new.scheduled_start;
+      select e.started_at, crm_v2.onboarding_anchor(e.contract_id, e.started_at) into v_prev
+        from crm_v2.enrollments e where e.enrollment_id = new.enrollment_id;
+      if new.booked_at < v_prev.started_at or new.scheduled_start > v_prev.onboarding_anchor + interval '5 days' then
+        raise exception 'the onboarding call must be booked after close and scheduled within 5 days after the first payment (payment %, scheduled %)', v_prev.onboarding_anchor, new.scheduled_start;
       end if;
     end if;
   elsif tg_table_name = 'payment_plans' then
@@ -1486,7 +1686,7 @@ begin
                     for each row execute function crm_v2.trg_validate_reasons()', t.tbl);
   end loop;
 
-  for t in select unnest(array['lead_history', 'deal_history', 'touchpoints', 'outreach_attempts', 'change_log']) as tbl
+  for t in select unnest(array['lead_history', 'deal_history', 'touchpoints', 'outreach_attempts', 'closer_earnings', 'change_log']) as tbl
   loop
     execute format('create trigger append_only before update or delete on crm_v2.%I
                     for each row execute function crm_v2.trg_append_only()', t.tbl);
@@ -1522,6 +1722,10 @@ create trigger placements_before before insert or update on crm_v2.placements
   for each row execute function crm_v2.trg_delivery_before();
 create trigger enrollments_before before insert or update on crm_v2.enrollments
   for each row execute function crm_v2.trg_enrollments_before();
+create trigger closer_earnings_before before insert on crm_v2.closer_earnings
+  for each row execute function crm_v2.trg_closer_earnings_before();
+create trigger closer_earnings_after after insert on crm_v2.closer_earnings
+  for each row execute function crm_v2.trg_closer_earnings_after();
 
 -- =============================================================================
 -- 11. SEED ROWS FOR CONFIGURATION TABLES
@@ -1614,7 +1818,10 @@ insert into crm_v2.reason_codes (reason_code, category, label) values
   ('ec_no_results',         'enrollment_churn', 'Did not see results'),
   ('ec_no_longer_needed',   'enrollment_churn', 'No longer needs the service'),
   ('ec_refunded',           'enrollment_churn', 'Left with a refund'),
-  ('ec_payment_default',    'enrollment_churn', 'Stopped paying');
+  ('ec_payment_default',    'enrollment_churn', 'Stopped paying'),
+  ('pe_quit',               'placement_end',    'Placed rep quit'),
+  ('pe_let_go',             'placement_end',    'Customer let the placed rep go'),
+  ('pe_no_start',           'placement_end',    'Placed rep never started');
 
 insert into crm_v2.marketing_channels (channel_code, display_name, is_paid) values
   ('paid_social',      'Paid social (Meta, TikTok)',  true),
@@ -1635,7 +1842,7 @@ insert into crm_v2.offers (offer_code, name, business_line, customer_type, first
   ('rec_diy',           'DIY recruitment',          'recruitment', 'b2b', 'first_placement',
    'Recruitment, do it yourself: $497 per job post.'),
   ('rec_dfy',           'DFY recruitment',          'recruitment', 'b2b', 'first_placement',
-   'Recruitment, done for you: $1,000 admin fee to open the account, then a fee per hire.'),
+   'Recruitment, done for you: $1,000 admin fee to open the account, then a fee per hire (closers: 9% of earnings up to $100k earned, or 3% up to $300k earned).'),
   ('ops_dfy_systems',   'DFY Ops systems',          'operations',  'b2b', 'systems_live',
    'Done-for-you sales operations systems, $5,000 per month, recurring. Sold as a cross-sell to recruitment customers.'),
   ('trn_sales_training_5k', 'Sales training ($5k)', 'training',    'b2c', 'payment_and_community',
@@ -1644,24 +1851,27 @@ insert into crm_v2.offers (offer_code, name, business_line, customer_type, first
    'Entry training program, $497.');
 -- offer_id follows the order above: 1 free job post, 2 DIY, 3 DFY, 4 Ops systems, 5 training 5k, 6 training 497.
 
-insert into crm_v2.offer_fee_rules (offer_id, fee_code, fee_type, hire_role, amount, percent_rate, comp_min_excl, comp_max_incl, description)
-select o.offer_id, v.fee_code, v.fee_type::crm_v2.fee_type, v.hire_role::crm_v2.hire_role, v.amount, v.percent_rate, v.comp_min, v.comp_max, v.description
+insert into crm_v2.offer_fee_rules (offer_id, fee_code, fee_type, hire_role, amount, percent_rate, earnings_cap, price_pending, description)
+select o.offer_id, v.fee_code, v.fee_type::crm_v2.fee_type, v.hire_role::crm_v2.hire_role, v.amount, v.percent_rate, v.earnings_cap, v.price_pending, v.description
   from (values
-    (1, 'rec_free_job_post',        'free_job_post_fee',     'per_job_post',      null,     0.00,  null,    null,       null,      'Free job post: $0 per post.'),
-    (2, 'rec_diy',                  'diy_job_post_fee',      'per_job_post',      null,   497.00,  null,    null,       null,      'DIY: $497 per job post.'),
-    (3, 'rec_dfy',                  'dfy_admin_fee',         'signing_flat',      null,  1000.00,  null,    null,       null,      'DFY: $1,000 admin fee to open the account.'),
-    (4, 'rec_dfy',                  'dfy_hire_setter',       'per_hire_flat',     'setter', 3000.00, null,  null,       null,      'DFY: $3,000 upfront per setter hired.'),
-    (5, 'rec_dfy',                  'dfy_hire_csm',          'per_hire_flat',     'csm',  5000.00,  null,    null,       null,      'DFY: $5,000 upfront per CSM hired.'),
-    (6, 'rec_dfy',                  'dfy_hire_closer_9pct',  'per_hire_percent',  'closer', null,  0.0900,  0.00,  100000.00,      'DFY: 9% of the closer''s first-year comp when comp is up to $100k (assumption, see decisions.md).'),
-    (7, 'rec_dfy',                  'dfy_hire_closer_6pct',  'per_hire_percent',  'closer', null,  0.0600, 100000.00, 300000.00,  'DFY: 6% of the closer''s first-year comp when comp is above $100k and up to $300k (assumption, see decisions.md).'),
-    (8, 'ops_dfy_systems',          'ops_monthly_fee',       'monthly_recurring', null,  5000.00,  null,    null,       null,      'DFY Ops systems: $5,000 per month.'),
-    (9, 'trn_sales_training_5k',    'training_5k_fee',       'signing_flat',      null,  5000.00,  null,    null,       null,      'Sales training: $5,000 (payment plans allowed).'),
-    (10, 'trn_training_program_497', 'training_497_fee',      'signing_flat',      null,   497.00,  null,    null,       null,      'Training program: $497.')
-  ) as v(seq, offer_code, fee_code, fee_type, hire_role, amount, percent_rate, comp_min, comp_max, description)
+    (1, 'rec_free_job_post',        'free_job_post_fee',     'per_job_post',      null,            0.00, null,       null,  false, 'Free job post: $0 per post.'),
+    (2, 'rec_diy',                  'diy_job_post_fee',      'per_job_post',      null,          497.00, null,       null,  false, 'DIY: $497 per job post.'),
+    (3, 'rec_dfy',                  'dfy_admin_fee',         'signing_flat',      null,         1000.00, null,       null,  false, 'DFY: $1,000 admin fee to open the account.'),
+    (4, 'rec_dfy',                  'dfy_hire_setter',       'per_hire_flat',     'setter',     3000.00, null,       null,  false, 'DFY: $3,000 upfront per setter hired. 30-day replacement guarantee.'),
+    (5, 'rec_dfy',                  'dfy_hire_csm',          'per_hire_flat',     'csm',        5000.00, null,       null,  false, 'DFY: $5,000 upfront per CSM hired. 30-day replacement guarantee.'),
+    (6, 'rec_dfy',                  'dfy_closer_plan_9pct',  'per_hire_percent',  'closer',        null, 0.0900, 100000.00, false, 'DFY closer plan A: 9% of the placed closer''s earnings as they accrue, until the closer has earned $100,000. Replacement guarantee until the cap is reached.'),
+    (7, 'rec_dfy',                  'dfy_closer_plan_3pct',  'per_hire_percent',  'closer',        null, 0.0300, 300000.00, false, 'DFY closer plan B: 3% of the placed closer''s earnings as they accrue, until the closer has earned $300,000. Replacement guarantee until the cap is reached.'),
+    (8, 'ops_dfy_systems',          'ops_monthly_fee',       'monthly_recurring', null,         5000.00, null,       null,  false, 'DFY Ops systems: $5,000 per month.'),
+    (9, 'trn_sales_training_5k',    'training_5k_fee',       'signing_flat',      null,         5000.00, null,       null,  false, 'Sales training: $5,000 (payment plans allowed).'),
+    (10, 'trn_training_program_497', 'training_497_fee',     'signing_flat',      null,          497.00, null,       null,  false, 'Training program: $497.'),
+    (11, 'rec_dfy',                 'dfy_hire_sales_manager','per_hire_flat',     'sales_manager',  null, null,       null,  true,  'DFY: fee per sales manager hired. PRICE NOT SET YET (price_pending). 30-day replacement guarantee.')
+  ) as v(seq, offer_code, fee_code, fee_type, hire_role, amount, percent_rate, earnings_cap, price_pending, description)
   join crm_v2.offers o on o.offer_code = v.offer_code
- order by v.seq;   -- keeps fee_rule_id in this order (1 to 10)
+ order by v.seq;   -- keeps fee_rule_id in this order (1 to 11)
 
--- Offer ladder (decision 2026-12-01): upsell and cross-sell paths, no time window.
+-- Offer ladder (decisions 2026-12-01 and 2026-12-02): upsell and cross-sell paths, no time window.
+-- Anything not listed is new business, for example $5k training to $497, or a
+-- training (B2C) customer whose company later buys DFY Ops systems.
 insert into crm_v2.offer_ladder (from_offer_id, to_offer_id, expansion_type, note)
 select f.offer_id, t.offer_id, v.expansion_type::crm_v2.deal_type, v.note
   from (values
@@ -1671,8 +1881,7 @@ select f.offer_id, t.offer_id, v.expansion_type::crm_v2.deal_type, v.note
     ('rec_free_job_post',     'ops_dfy_systems',          'cross_sell', 'Recruitment customer adds Ops systems'),
     ('rec_diy',               'ops_dfy_systems',          'cross_sell', 'Recruitment customer adds Ops systems'),
     ('rec_dfy',               'ops_dfy_systems',          'cross_sell', 'Recruitment customer adds Ops systems'),
-    ('trn_sales_training_5k', 'trn_training_program_497', 'upsell',     'Samuel: the $497 program bought after the $5k training is an upsell'),
-    ('trn_training_program_497', 'trn_sales_training_5k', 'upsell',     'Assumption: moving up from $497 to $5k is also an upsell')
+    ('trn_training_program_497', 'trn_sales_training_5k', 'upsell',     'The only training upsell: $497 program to $5k training (Samuel, 2026-12-02)')
   ) as v(from_code, to_code, expansion_type, note)
   join crm_v2.offers f on f.offer_code = v.from_code
   join crm_v2.offers t on t.offer_code = v.to_code;
@@ -1801,6 +2010,8 @@ select l.lead_id,
        l.business_line,
        l.created_at,
        crm_v2.biz_month(l.created_at)                                    as created_month,
+       l.sourced_from_contract_id,
+       l.sourced_from_contract_id is not null                            as sourced_from_training,
        t.channel_code                                                    as source_channel,
        t.touch_type                                                      as source_touch_type,
        t.campaign_id                                                     as source_campaign_id,
@@ -2091,7 +2302,9 @@ comment on view crm_v2.v_contract_roots is
 --   First value (decision 2026-12-01):
 --     recruitment offers (free, DIY, DFY): first placement placed_at
 --     training offers: first cleared payment AND community join (the later of the two)
---     Ops systems: systems_live_at (assumption, see decisions.md)
+--     Ops systems: systems_live_at, the day the systems go live (confirmed 2026-12-02)
+--   Onboarding (decision 2026-12-02): the onboarding call must happen within 5
+--   days AFTER the first payment clears (DFY: the $1,000 admin fee). That is CR7.
 create view crm_v2.v_enrollment_health as
 with pay as (
   select contract_id, min(resolved_at) as first_payment_at
@@ -2132,6 +2345,7 @@ select e.enrollment_id,
        r.root_contract_id,
        e.started_at                                                        as won_at,
        crm_v2.biz_month(e.started_at)                                      as won_month,
+       crm_v2.onboarding_anchor(e.contract_id, e.started_at)               as onboarding_anchor_at,
        e.status,
        e.status_changed_at,
        e.status_reason_code,
@@ -2139,15 +2353,14 @@ select e.enrollment_id,
        onb.onboarding_booked_at,
        onb.onboarding_held_at,
        coalesce(onb.onboarding_no_shows, 0)                                as onboarding_no_shows,
-       coalesce(onb.onboarding_held_at <= e.started_at + interval '5 days', false) as onboarding_within_5d,
-       crm_v2.days_between(e.started_at, onb.onboarding_held_at)           as days_to_onboarding_call,
+       coalesce(onb.onboarding_held_at <= crm_v2.onboarding_anchor(e.contract_id, e.started_at) + interval '5 days', false) as onboarding_within_5d,
+       crm_v2.days_between(crm_v2.onboarding_anchor(e.contract_id, e.started_at), onb.onboarding_held_at) as days_to_onboarding_call,
        pay.first_payment_at,
        e.community_joined_at,
        plc.first_placement_at,
        coalesce(plc.placements, 0)                                         as placements,
        fv.first_value_at,
        crm_v2.days_between(e.started_at, fv.first_value_at)                as days_to_first_value,
-       coalesce(fv.first_value_at <= e.started_at + interval '30 days', false) as first_value_within_30d,
        e.status = 'churned' and (fv.first_value_at is null or fv.first_value_at > e.status_changed_at)
                                                                            as churned_before_first_value
   from crm_v2.enrollments e
@@ -2160,7 +2373,65 @@ select e.enrollment_id,
   left join plc on plc.contract_id = e.contract_id
   left join onb on onb.enrollment_id = e.enrollment_id;
 comment on view crm_v2.v_enrollment_health is
-  'Grain: enrollment. Onboarding call SLA (held within 5 days of close), time to first value by offer rule, 30-day activation flag, churn before first value.';
+  'Grain: enrollment. Onboarding success (call held within 5 days after the first payment, the $1,000 admin fee for DFY), time to first value by offer rule, churn before first value.';
+
+-- 12j2. Placements: closer earnings toward the cap, accrued fee, completion and guarantee.
+create view crm_v2.v_placements as
+with chain as (
+  select p.root_placement_id,
+         sum(e.counted_amount)  as chain_counted_earnings,
+         sum(e.accrued_fee)     as chain_accrued_fee
+    from crm_v2.closer_earnings e
+    join crm_v2.placements p on p.placement_id = e.placement_id
+   group by p.root_placement_id
+), own as (
+  select placement_id, sum(amount) as earnings_reported, sum(accrued_fee) as accrued_fee, max(earned_at) as last_earned_at
+    from crm_v2.closer_earnings group by placement_id
+), flat as (
+  select placement_id, sum(amount) as flat_fee
+    from crm_v2.contract_fees where closer_earning_id is null and placement_id is not null
+   group by placement_id
+)
+select p.placement_id,
+       p.contract_id,
+       p.hire_role,
+       p.candidate_name,
+       p.placed_at,
+       p.replaces_placement_id,
+       p.root_placement_id,
+       r.fee_code                                                          as closer_plan,
+       r.percent_rate,
+       r.earnings_cap,
+       coalesce(o.earnings_reported, 0)                                    as earnings_reported,
+       coalesce(c.chain_counted_earnings, 0)                               as chain_earnings_toward_cap,
+       r.earnings_cap - coalesce(c.chain_counted_earnings, 0)              as earnings_left_to_cap,
+       coalesce(o.accrued_fee, 0)                                          as accrued_fee,
+       coalesce(c.chain_accrued_fee, 0)                                    as chain_accrued_fee,
+       round(r.percent_rate * r.earnings_cap, 2)                           as max_fee,
+       coalesce(f.flat_fee, 0)                                             as flat_fee,
+       p.completed_at,
+       crm_v2.days_between(p.placed_at, p.completed_at)                    as days_to_complete,
+       p.ended_at,
+       p.end_reason_code,
+       case when p.hire_role = 'closer' then p.completed_at
+            else p.placed_at + interval '30 days' end                      as guarantee_ends_at,
+       case when p.hire_role = 'closer' then p.completed_at is null
+            else now() <= p.placed_at + interval '30 days' end             as guarantee_active,
+       p.ended_at is not null
+         and case when p.hire_role = 'closer' then p.completed_at is null
+                  else p.ended_at <= p.placed_at + interval '30 days' end  as left_under_guarantee,
+       exists (select 1 from crm_v2.placements x where x.replaces_placement_id = p.placement_id) as was_replaced,
+       rf.price_pending                                                    as role_fee_price_pending
+  from crm_v2.placements p
+  join crm_v2.contracts k on k.contract_id = p.contract_id
+  left join crm_v2.offer_fee_rules r on r.fee_rule_id = p.fee_rule_id
+  left join chain c on c.root_placement_id = p.root_placement_id
+  left join own o   on o.placement_id = p.placement_id
+  left join flat f  on f.placement_id = p.placement_id
+  left join crm_v2.offer_fee_rules rf
+         on rf.offer_id = k.offer_id and rf.fee_type = 'per_hire_flat' and rf.hire_role = p.hire_role;
+comment on view crm_v2.v_placements is
+  'Grain: placement. Closers: earnings toward the plan cap (shared across a replacement chain), fee accrued so far, completion when the cap is reached, max fee = rate x cap. Guarantee: 30 days for setters, CSMs and sales managers; until completion for closers.';
 
 -- 12k. Bowtie lifecycle per contact (derived, forward only).
 create view crm_v2.v_contact_lifecycle as
@@ -2299,14 +2570,15 @@ comment on view crm_v2.v_bowtie_left_monthly is
   'Grain: month. Left side of the bowtie. VM = volume, CR = conversion (output / input), dt = median time between steps. CR1 on the contact cohort of the month; CR2 to CR6 on the lead cohort of the month (later steps counted whenever they happen).';
 
 -- 12n. Bowtie right side by win cohort (new_business wins in the month).
---   CR7 onboarding success = first value within 30 days / wins
+--   CR7 onboarding success = onboarding call held within 5 days after the first
+--       payment (DFY: the $1,000 admin fee) / wins (decision 2026-12-02)
 --   CR8 GRR  = (committed - refunds - net chargebacks - written-off defaults on the original contract) / committed
 --   CR9 expansion = (usage fees after signing + won upsell and cross-sell contracts, net of their losses) / started revenue
 --   NRR = (committed - original losses + net expansion) / committed
 --   No time window on expansion (decision 2026-12-01): cumulative to date.
 create view crm_v2.v_bowtie_right_monthly as
 with root as (
-  select eh.contract_id, eh.won_month, eh.won_at, eh.onboarding_within_5d, eh.first_value_at, eh.first_value_within_30d,
+  select eh.contract_id, eh.won_month, eh.won_at, eh.onboarding_within_5d, eh.first_value_at,
          eh.days_to_first_value, eh.churned_before_first_value, f.signing_value,
          f.refunded + f.charged_back - f.chargeback_reversed + f.written_off as root_losses,
          f.usage_fees_after_signing as root_usage, f.net_cash_collected as root_cash
@@ -2329,9 +2601,7 @@ select root.won_month                                                         as
        count(*)                                                               as vm6_customers,
        sum(root.signing_value)                                                as vm7_committed_revenue,
        count(*) filter (where root.onboarding_within_5d)                      as onboarding_calls_within_5d,
-       round(count(*) filter (where root.onboarding_within_5d)::numeric / count(*), 4)   as onboarding_sla_rate,
-       count(*) filter (where root.first_value_within_30d)                    as activated_within_30d,
-       round(count(*) filter (where root.first_value_within_30d)::numeric / count(*), 4) as cr7_onboarding_success,
+       round(count(*) filter (where root.onboarding_within_5d)::numeric / count(*), 4)   as cr7_onboarding_success,
        round(count(*) filter (where root.first_value_at is not null)::numeric / count(*), 4) as reached_first_value_rate,
        round((percentile_cont(0.5) within group (order by root.days_to_first_value))::numeric, 2) as dt7_median_days_to_first_value,
        sum(root.signing_value) - coalesce(sum(root.signing_value) filter (where root.churned_before_first_value), 0) as vm8_started_revenue,
@@ -2350,7 +2620,7 @@ select root.won_month                                                         as
   left join exp e on e.root_contract_id = root.contract_id
  group by root.won_month;
 comment on view crm_v2.v_bowtie_right_monthly is
-  'Grain: win cohort month (new_business). Right side of the bowtie: onboarding SLA, CR7 onboarding success (first value within 30 days), CR8 GRR, CR9 expansion, NRR, net cash and LTV. Expansion has no time window and includes usage fees (extra hires, job posts, months) plus upsell and cross-sell contracts.';
+  'Grain: win cohort month (new_business). Right side of the bowtie: CR7 onboarding success (onboarding call within 5 days after the first payment), first value and time to first value, CR8 GRR, CR9 expansion, NRR, net cash and LTV. Expansion has no time window and includes usage fees (extra hires, job posts, months) plus upsell and cross-sell contracts.';
 
 -- 12o. Follow-up effectiveness, deal grain.
 --   Eligible = deals that entered "awaiting decision" (opportunity not decided
@@ -2752,19 +3022,32 @@ select 'plan_total_mismatch', 'contract', k.contract_id, 'payment plan does not 
   from crm_v2.v_contract_financials k
  where k.status = 'active' and k.signing_value > 0 and k.schedule_gap <> 0
 union all
-select 'onboarding_call_late', 'enrollment', e.enrollment_id, 'onboarding call not held within 5 days of close'
+select 'onboarding_call_late', 'enrollment', e.enrollment_id, 'onboarding call not held within 5 days after the first payment'
   from crm_v2.v_enrollment_health e
- where not e.onboarding_within_5d and e.won_at < now() - interval '5 days'
+ where not e.onboarding_within_5d and e.onboarding_anchor_at < now() - interval '5 days'
 union all
 select 'community_not_joined', 'enrollment', e.enrollment_id, 'training customer has not joined the community 7 days after close'
   from crm_v2.v_enrollment_health e
  where e.business_line = 'training' and e.community_joined_at is null and e.won_at < now() - interval '7 days'
 union all
-select 'placement_without_fee', 'placement', p.placement_id, 'placement on an offer with per-hire fees has no fee row'
+select 'placement_without_fee', 'placement', p.placement_id, 'placement with a priced flat hire fee has no fee row'
   from crm_v2.placements p
   join crm_v2.contracts k on k.contract_id = p.contract_id
- where exists (select 1 from crm_v2.offer_fee_rules r where r.offer_id = k.offer_id and r.fee_type in ('per_hire_flat', 'per_hire_percent'))
+ where p.replaces_placement_id is null
+   and exists (select 1 from crm_v2.offer_fee_rules r where r.offer_id = k.offer_id and r.fee_type = 'per_hire_flat'
+                  and r.hire_role = p.hire_role and not r.price_pending)
    and not exists (select 1 from crm_v2.contract_fees f where f.placement_id = p.placement_id)
+union all
+select 'hire_fee_price_pending', 'placement', p.placement_id, 'placed a ' || p.hire_role || ' but the price of that hire is not set yet'
+  from crm_v2.placements p
+  join crm_v2.contracts k on k.contract_id = p.contract_id
+ where p.replaces_placement_id is null
+   and exists (select 1 from crm_v2.offer_fee_rules r where r.offer_id = k.offer_id and r.fee_type = 'per_hire_flat'
+                  and r.hire_role = p.hire_role and r.price_pending)
+union all
+select 'replacement_owed', 'placement', v.placement_id, 'rep left under the replacement guarantee and has no replacement yet'
+  from crm_v2.v_placements v
+ where v.left_under_guarantee and not v.was_replaced
 union all
 select 'job_post_without_fee', 'job_post', j.job_post_id, 'job post on an offer with per-post fees has no fee row'
   from crm_v2.job_posts j

@@ -3,7 +3,7 @@
 Schema: `crm_v2` (Postgres 17 / Supabase conventions). File: `schema/crm_v2.sql`. Schema only, no business data yet.
 
 Business case: **Nomadic Closer**. Two sides of the business:
-- **Recruitment (B2B)**: companies hire setters, closers and CSMs through a free job post, DIY job posts or a done-for-you (DFY) service, plus DFY Ops systems as a monthly cross-sell.
+- **Recruitment (B2B)**: companies hire setters, closers, CSMs and sales managers through a free job post, DIY job posts or a done-for-you (DFY) service, plus DFY Ops systems as a monthly cross-sell.
 - **Sales training (B2C)**: a $5k training and a $497 training program.
 
 Every sale goes through a setter to closer funnel (setters qualify, closers sell). Decisions behind the model are in `docs/decisions.md`.
@@ -50,7 +50,7 @@ Design rules:
 
 `lifecycle_stage` = the highest stage reached. Evangelist sits on top, so a partner who never bought is still an evangelist. Lifecycle never goes back: a lost deal does not undo "opportunity".
 
-## 3. Entities (31 tables)
+## 3. Entities (32 tables)
 
 ### Reference (configuration)
 | Table | Grain | Purpose |
@@ -59,8 +59,8 @@ Design rules:
 | `reason_codes` | reason | Controlled list of reasons, each in one of 18 categories. |
 | `marketing_channels` | channel | Channel list with `is_paid`. |
 | `offers` | offer | The 6 Nomadic Closer offers: business line, B2B or B2C, first value rule. |
-| `offer_fee_rules` | fee an offer can charge | The price list: signing fee, per job post, per hire (flat or % of first-year comp in bands), monthly. |
-| `offer_ladder` | from offer x to offer | Allowed upsell and cross-sell paths. |
+| `offer_fee_rules` | fee an offer can charge | The price list: signing fee, per job post, per hire (flat, or a closer plan: % of the closer's earnings until an earnings cap), monthly. `price_pending` marks a fee not priced yet (sales manager). |
+| `offer_ladder` | from offer x to offer | Allowed upsell and cross-sell paths. Training has one ($497 to $5k); nothing leads out of training. |
 
 ### People
 | Table | Grain | Purpose |
@@ -80,7 +80,7 @@ Design rules:
 ### Lead and deal layers
 | Table | Grain | Purpose |
 |---|---|---|
-| `leads` | contact x sales cycle | Setter-side record: source touch, intel score, `mql_at` (automatic), `sales_accepted_at` (SAL), current stage and status. |
+| `leads` | contact x sales cycle | Setter-side record: source touch, intel score, `mql_at` (automatic), `sales_accepted_at` (SAL), current stage and status. `sourced_from_contract_id`: a training student's company coming in as new business. |
 | `lead_history` | one change | Append-only stage and status changes with reason. |
 | `deals` | offer pitched | Closer-side record: `deal_type` (new_business, upsell, cross_sell), lead or parent contract, offer, current stage and status. |
 | `deal_history` | one change | Append-only stage and status changes with reason. |
@@ -108,7 +108,8 @@ Design rules:
 |---|---|---|
 | `enrollments` | won contract | Created automatically on won. Community join (training), systems live (Ops), status with reasons. |
 | `job_posts` | job post | Recruitment posts (free and DIY are charged per post). |
-| `placements` | placed rep | Hires for a recruitment customer, with first-year comp (closer fee). First value for recruitment. |
+| `placements` | placed rep | Hires for a recruitment customer (setter, closer, CSM, sales manager). Closers carry their fee plan; `completed_at` is set when earnings reach the cap. `ended_at`, end reason and `replaces_placement_id` for the replacement guarantee. First value for recruitment. |
+| `closer_earnings` | earnings report | Append-only earnings of a placed closer. A trigger counts them toward the plan cap, accrues the fee and creates the fee row. |
 
 ### Audit
 | Table | Grain | Purpose |
@@ -154,6 +155,10 @@ erDiagram
   contracts ||--o{ placements : ""
   job_posts ||--o{ placements : ""
   placements ||--o| contract_fees : "hire fee"
+  placements ||--o{ closer_earnings : ""
+  closer_earnings ||--|| contract_fees : "accrued closer fee"
+  placements ||--o| placements : "replaced by"
+  contracts ||--o{ leads : "sourced from training"
   job_posts ||--o| contract_fees : "post fee"
   reps ||--o{ rep_role_assignments : ""
   teams ||--o{ rep_role_assignments : ""
@@ -193,13 +198,14 @@ erDiagram
 
 ### Offers and fees
 - A fee must use a rule of the contract's offer, and its `list_amount` must equal the price list (discount only with a `discount` reason).
-- Signing fees: once per contract, at `signed_at`. Job post fees: at the post's `published_at`. Hire fees: at the placement's `placed_at`, for the right role; percent fees check the comp band (`(0, 100k]` = 9%, `(100k, 300k]` = 6%). Monthly fees need a `billing_month`.
-- Job posts and placements only on recruitment contracts. Closer placements need first-year comp.
+- Signing fees: once per contract, at `signed_at`. Job post fees: at the post's `published_at`. Flat hire fees: at the placement's `placed_at`, for the right role, once per placement, never for a guarantee replacement, and never while the rule is `price_pending`. Closer fees: only created by `closer_earnings` (rate x earnings counted under the cap, at `earned_at`). Monthly fees need a `billing_month`.
+- Job posts and placements only on recruitment contracts. Closers on DFY need a plan (9% until $100k earned or 3% until $300k earned). Earnings after the cap are refused; `completed_at` is set automatically.
+- Replacement guarantee: setters, CSMs and sales managers within 30 days of placement; closers until the cap is reached. The replacement keeps the role, contract and closer plan (the cap is shared along the chain).
 
 ### Activities and delivery
 - Appointments belong to exactly one parent: setter call to a lead, closer call to a deal, onboarding call to an enrollment. Outcomes are checked per call type.
 - All first-round appointment rules stay: cancel fields, `canceled` = contact, `canceled_by_us` = rep or system, reasons for missed calls, confirmation status and dates, `cbu_not_confirmed` only when unconfirmed, reschedule chains.
-- Onboarding: one original booking per enrollment, booked after close and scheduled within 5 days of close. Reschedules may pass day 5 (flagged in `v_dq_issues`).
+- Onboarding: one original booking per enrollment, booked after close and scheduled within 5 days after the first payment (`onboarding_anchor()`; DFY: the $1,000 admin fee). Reschedules may pass day 5 (flagged in `v_dq_issues`).
 - Tasks belong to a lead or a deal; completion fields must match the status.
 - Enrollment pause and churn need reasons of category `enrollment_pause` / `enrollment_churn`.
 
@@ -209,18 +215,18 @@ erDiagram
 |---|---|---|
 | `v_appointment_facts` | appointment | Booked in advance, start delay, confirmation timing, reschedule chain |
 | `v_appointment_rates_monthly` | month x call type x host | Show, no-show, cancellation, canceled-by-us, reschedule, confirmation rates |
-| `v_lead_funnel` | lead | Stages reached, MQL, SQL, skipped setter, stage and reason at close, speed to lead |
+| `v_lead_funnel` | lead | Stages reached, MQL, SQL, skipped setter, sourced from training, stage and reason at close, speed to lead |
 | `v_deal_funnel` | deal | Opportunity, decided within 24h, awaiting decision, won/lost time, stage and reason at close |
 | `v_closed_at_stage` | closed lead or lost deal | Lost or disqualified at which stage, and why |
 | `v_stage_durations` | record x stage visit | Time in stage (velocity) for both pipelines |
 | `v_installment_status` | installment | Paid, partially paid, overdue, upcoming, void |
 | `v_contract_financials` | contract | Signing value, usage fees, collected, net cash, collection rate, refunds, written off, schedule gap |
 | `v_contract_roots` | contract | Which original contract an upsell or cross-sell grew from |
-| `v_enrollment_health` | enrollment | Onboarding call within 5 days, first value, time to first value, churn before value |
+| `v_enrollment_health` | enrollment | Onboarding anchor (first payment), onboarding call within 5 days of it, first value, time to first value, churn before value |
 | `v_contact_lifecycle` | contact | Bowtie lifecycle timestamps and current stage, non-client evangelists |
 | `v_customer_value` | customer | Realized LTV and expansion |
 | `v_bowtie_left_monthly` | month | VM1 to VM7, CR1 to CR6, SAL rates, dt1 to dt5 |
-| `v_bowtie_right_monthly` | win cohort month | Onboarding SLA, CR7, CR8 (GRR), CR9, NRR, VM8 to VM10, dt7, dt9 |
+| `v_bowtie_right_monthly` | win cohort month | CR7 (onboarding within 5 days of first payment), CR8 (GRR), CR9, NRR, VM8 to VM10, dt7, dt9 |
 | `v_followup_deals` | awaiting-decision deal | Follow-up touches, timing, on time or late |
 | `v_followup_effectiveness` | one row | Recovery rate, win rate with vs without follow-up, follow-ups to win, on-time rates |
 | `v_followup_by_count` | number of follow-ups | Win rate by follow-up count |
@@ -230,7 +236,8 @@ erDiagram
 | `v_sales_cost_monthly` | month | Media + acquisition rep pay, new customers, blended CAC |
 | `v_channel_economics_monthly` | month x channel x model | Cost per lead, CAC media and fully loaded, ROAS |
 | `v_pipeline_forecast` | open deal | Weighted pipeline with learned stage probabilities |
-| `v_dq_issues` | problem | 17 data quality checks; should be empty |
+| `v_placements` | placement | Closer earnings toward the cap, accrued fee, max fee, completion, guarantee end and status, replacements |
+| `v_dq_issues` | problem | 19 data quality checks (incl. `hire_fee_price_pending`, `replacement_owed`); should be empty except known pending prices |
 
 ## 7. Metric catalog
 
@@ -260,12 +267,11 @@ All monthly buckets use `biz_month()` (America/New_York). Medians, not means, fo
 | CR4 SQL to opportunity | opportunities / SQLs |
 | CR5 Win rate | wins / opportunities |
 | CR6 Commit | committed revenue / wins (average signing value) |
-| CR7 Onboarding success | customers with first value within 30 days of close / customers (win cohort) |
+| CR7 Onboarding success | customers whose onboarding call was held within 5 days after the first payment (DFY: the $1,000 admin fee) / customers (win cohort) |
 | CR8 Gross revenue retention | (committed - refunds - net chargebacks - written-off defaults on the original contract) / committed |
 | CR9 Expansion | (usage fees after signing + won upsell and cross-sell value, net of their losses) / started revenue |
 | NRR | (committed - original losses + net expansion) / committed. No time window |
 | SAL acceptance and SLA | MQLs worked by a human / MQLs; worked within 5 minutes; within 1 hour |
-| Onboarding SLA rate | customers whose onboarding call was held within 5 days of close / customers |
 
 ### Bowtie: time (dt, medians)
 | Metric | Formula |
@@ -276,7 +282,7 @@ All monthly buckets use `biz_month()` (America/New_York). Medians, not means, fo
 | dt3 | qualified at - mql_at |
 | dt4 | opportunity (held closer call) - qualified at |
 | dt5 Sales cycle | won at - opportunity |
-| dt6 Onboarding call | onboarding call held - won at (`days_to_onboarding_call`) |
+| dt6 Onboarding call | onboarding call held - first payment (`days_to_onboarding_call`) |
 | dt7 Time to first value | first_value_at - won at |
 | dt9 Time to expansion | first expansion won - original won at |
 
@@ -285,7 +291,7 @@ All monthly buckets use `biz_month()` (America/New_York). Medians, not means, fo
 |---|---|
 | Free job post, DIY, DFY recruitment | First rep placed (`placements.placed_at`) |
 | $5k training, $497 program | First payment cleared and community joined, the later of the two |
-| DFY Ops systems | Systems live (`enrollments.systems_live_at`), assumption |
+| DFY Ops systems | Systems live (`enrollments.systems_live_at`), confirmed 2026-12-02 |
 
 ### Appointments (anchored on scheduled_start)
 | Metric | Numerator | Denominator |
@@ -353,12 +359,12 @@ Models: first touch, last touch, linear, position based (40% first, 40% last, 20
 - 6 months, about 400 leads across channels and both business lines, with realistic intel scores (about 70% MQL).
 - Outreach attempts, setter and closer calls with the first-round mix of confirmations, cancels, reschedules and no-shows.
 - About 30% of opportunities awaiting decision, with follow-up tasks (some late) and follow-up calls.
-- Training wins on plans with some failed charges, refunds and one chargeback; recruitment wins with job posts and placements (closers in both comp bands); a few Ops cross-sells with monthly fees and one cancellation.
-- A handful of upsells ($5k to $497), referral partners who never buy, and one churned enrollment.
+- Training wins on plans with some failed charges, refunds and one chargeback; recruitment wins with job posts and placements (closers on both plans, some reaching the cap within a month, a few guarantee replacements); a few Ops cross-sells with monthly fees and one cancellation.
+- A handful of upsells ($497 to $5k), training students whose company later buys recruitment or Ops as new business, referral partners who never buy, and one churned enrollment.
 
 ## 9. How it was validated
 
 Local PostgreSQL 17, throwaway database:
-1. `schema/crm_v2.sql` loads with `ON_ERROR_STOP` (31 tables, 24 views, 18 enums).
-2. `tests/smoke_test.sql` runs 7 stories through every layer (see the file header) and prints every main view. `v_dq_issues` returns 0 rows.
-3. `tests/guardrail_tests.sh` runs 60 cases: 49 must fail (each fails with the expected rule) and 11 must pass (all pass).
+1. `schema/crm_v2.sql` loads with `ON_ERROR_STOP` (32 tables, 25 views, 18 enums).
+2. `tests/smoke_test.sql` runs 8 stories through every layer (see the file header) and prints every main view. `v_dq_issues` returns 1 expected row: `hire_fee_price_pending` for the sales manager placed while that fee is not priced.
+3. `tests/guardrail_tests.sh` runs 84 cases: 65 must fail (each fails with the expected rule) and 19 must pass (all pass).
