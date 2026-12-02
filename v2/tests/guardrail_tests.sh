@@ -7,8 +7,9 @@ SCHEMA_FILE="$(cd "$(dirname "$0")/.." && pwd)/schema/crm_v2.sql"
 P="psql -q -X"
 
 # Seeded ids: offers 1 free job post, 2 DIY, 3 DFY, 4 Ops systems, 5 training 5k, 6 training 497.
-# Fee rules: 1 free post, 2 DIY post, 3 DFY admin, 4 DFY setter, 5 DFY CSM, 6 closer 9%, 7 closer 6%,
-#            8 Ops monthly, 9 training 5k, 10 training 497.
+# Fee rules: 1 free post, 2 DIY post, 3 DFY admin, 4 DFY setter, 5 DFY CSM,
+#            6 closer plan A (9% of earnings until $100k earned), 7 closer plan B (3% until $300k earned),
+#            8 Ops monthly, 9 training 5k, 10 training 497, 11 DFY sales manager (price pending, amount NULL).
 #
 # Shared setup:
 #   lead 1 (Luis): paid social form, intel 2 (MQL), qualified after a held setter call
@@ -52,8 +53,25 @@ insert into crm_v2.payments(contract_id,txn_type,status,amount,attempted_at,reso
 insert into crm_v2.deal_history(deal_id,changed_at,from_stage,to_stage,from_status,to_status) values
   (2,'2026-10-02 16:00','closer_booked','closer_held','open','open'),(2,'2026-10-02 16:10','closer_held','contract_signed','open','open'),(2,'2026-10-02 16:15','contract_signed','contract_signed','open','won');"
 won1="$contract $paid $signed $won"
+# Rita's DFY contract 2 signed but not won (for the not-yet-won expansion case).
+rita_dfy_signed_only="insert into crm_v2.lead_history(lead_id,changed_at,from_stage,to_stage,from_status,to_status) values (2,'2026-10-01 10:30','new','new','open','qualified');
+insert into crm_v2.deals(contact_id,lead_id,offer_id,created_at) values (2,2,3,'2026-10-01 10:35');
+insert into crm_v2.contracts(deal_id,offer_id,closer_rep_id,signed_at) values (2,3,2,'2026-10-02 16:10');"
+# Owen (contact 4), Luis's boss, referred by Luis: touch 3.
+owen_touch="insert into crm_v2.contacts(full_name,email,company_name,created_at) values ('Owen','o@x','Bright Sales','2026-11-01'); insert into crm_v2.touchpoints(contact_id,touched_at,touch_type,channel_code,referred_by_contact_id) values (4,'2026-11-01','referral','referral',1);"
+# Placements on Rita's DFY contract 2.
+closerA="insert into crm_v2.placements(contract_id,hire_role,candidate_name,fee_rule_id,placed_at) values (2,'closer','C',6,'2026-10-20');"
+closerB="insert into crm_v2.placements(contract_id,hire_role,candidate_name,fee_rule_id,placed_at) values (2,'closer','C',7,'2026-10-20');"
+setterP="insert into crm_v2.placements(contract_id,hire_role,candidate_name,placed_at) values (2,'setter','S','2026-10-20'); insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,placement_id,list_amount) values (2,4,'2026-10-20',1,3000);"
 
 fresh(){ $P -c "drop schema if exists crm_v2 cascade" >/dev/null 2>&1; $P -f "$SCHEMA_FILE" >/dev/null 2>&1; }
+# t497_ok: same as t_ok but deal 1 is the $497 program instead of the $5k training.
+setup497="$(printf '%s' "$setup" | sed "s/values (1,1,5,'2026-10-02 10:35')/values (1,1,6,'2026-10-02 10:35')/")"
+won497="insert into crm_v2.contracts(deal_id,offer_id,closer_rep_id,signed_at) values (1,6,2,'2026-10-04 12:00');
+insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,list_amount) values (1,10,'2026-10-04 12:00',497);
+insert into crm_v2.payments(contract_id,txn_type,status,amount,attempted_at,resolved_at) values (1,'charge','succeeded',497,'2026-10-04 12:01','2026-10-04 12:02');
+$signed $won"
+t497_ok(){ fresh; out=$($P -c "$setup497 $2; rollback;" 2>&1 | grep -E 'ERROR' | head -1); if [ -z "$out" ]; then echo "[must pass: $1] OK"; else echo "[must pass: $1] FAIL: $out"; fi; }
 t(){ fresh; out=$($P -c "$setup $2; rollback;" 2>&1 | grep -E 'ERROR' | head -1); if [ -n "$out" ]; then echo "[must fail: $1] $out"; else echo "[must fail: $1] FAIL: NO ERROR"; fi; }
 t_ok(){ fresh; out=$($P -c "$setup $2; rollback;" 2>&1 | grep -E 'ERROR' | head -1); if [ -z "$out" ]; then echo "[must pass: $1] OK"; else echo "[must pass: $1] FAIL: $out"; fi; }
 chk(){ echo "do \$\$ begin if not ($1) then raise exception 'check failed: %', \$q\$$1\$q\$; end if; end \$\$;"; }
@@ -91,11 +109,18 @@ t "won without signing fees"             "insert into crm_v2.contracts(deal_id,o
 t "won straight from closer_held"        "$contract $paid insert into crm_v2.deal_history(deal_id,changed_at,from_stage,to_stage,from_status,to_status) values (1,'2026-10-04 12:05','closer_held','closer_held','open','won')"
 t "deal lost without reason"             "insert into crm_v2.deal_history(deal_id,changed_at,from_stage,to_stage,from_status,to_status) values (1,'2026-10-05','closer_held','closer_held','open','lost')"
 t "deal lost with a nurture reason"      "insert into crm_v2.deal_history(deal_id,changed_at,from_stage,to_stage,from_status,to_status,reason_code) values (1,'2026-10-05','closer_held','closer_held','open','lost','nurture_later_date')"
-t "upsell not on the offer ladder"       "$won1 insert into crm_v2.deals(contact_id,deal_type,parent_contract_id,offer_id,created_at) values (1,'upsell',1,3,'2026-11-01')"
+t "upsell not on the offer ladder"       "$won1 $rita_dfy insert into crm_v2.deals(contact_id,deal_type,parent_contract_id,offer_id,created_at) values (2,'upsell',2,1,'2026-11-01')"
 t "cross-sell labeled as upsell"         "$won1 $rita_dfy insert into crm_v2.deals(contact_id,deal_type,parent_contract_id,offer_id,created_at) values (2,'upsell',2,4,'2026-11-01')"
-t "expansion of a contract not yet won"  "$contract $signed insert into crm_v2.deals(contact_id,deal_type,parent_contract_id,offer_id,created_at) values (1,'upsell',1,6,'2026-11-01')"
-t "expansion for another contact"        "$won1 insert into crm_v2.deals(contact_id,deal_type,parent_contract_id,offer_id,created_at) values (2,'upsell',1,6,'2026-11-01')"
-t_ok "upsell 5k > 497 on the ladder"     "$won1 insert into crm_v2.deals(contact_id,deal_type,parent_contract_id,offer_id,created_at) values (1,'upsell',1,6,'2026-11-01')"
+t "expansion of a contract not yet won"  "$rita_dfy_signed_only insert into crm_v2.deals(contact_id,deal_type,parent_contract_id,offer_id,created_at) values (2,'cross_sell',1,4,'2026-11-01')"
+t "expansion for another contact"        "$won1 $rita_dfy insert into crm_v2.deals(contact_id,deal_type,parent_contract_id,offer_id,created_at) values (1,'cross_sell',2,4,'2026-11-01')"
+t "upsell 5k > 497 (not an upsell)"      "$won1 insert into crm_v2.deals(contact_id,deal_type,parent_contract_id,offer_id,created_at) values (1,'upsell',1,6,'2026-11-01')"
+t "training customer cross-sold Ops"     "$won1 insert into crm_v2.deals(contact_id,deal_type,parent_contract_id,offer_id,created_at) values (1,'cross_sell',1,4,'2026-11-01')"
+t "training customer upsold to DFY recruitment" "$won1 insert into crm_v2.deals(contact_id,deal_type,parent_contract_id,offer_id,created_at) values (1,'upsell',1,3,'2026-11-01')"
+t "sourced_from on a training lead"      "$won1 $owen_touch insert into crm_v2.leads(contact_id,business_line,source_touchpoint_id,created_at,intel_score,intel_scored_at,sourced_from_contract_id) values (4,'training',3,'2026-11-01',4,'2026-11-01',1)"
+t "sourced_from a non-training contract" "$won1 $rita_dfy $owen_touch insert into crm_v2.leads(contact_id,business_line,source_touchpoint_id,created_at,intel_score,intel_scored_at,sourced_from_contract_id) values (4,'operations',3,'2026-11-01',4,'2026-11-01',2)"
+t497_ok "upsell 497 > 5k (the only training upsell)" "$won497 insert into crm_v2.deals(contact_id,deal_type,parent_contract_id,offer_id,created_at) values (1,'upsell',1,5,'2026-11-01')"
+t_ok "student's company buys Ops as new business (other buyer)" "$won1 $owen_touch insert into crm_v2.leads(contact_id,business_line,source_touchpoint_id,created_at,intel_score,intel_scored_at,sourced_from_contract_id) values (4,'operations',3,'2026-11-01',4,'2026-11-01',1); insert into crm_v2.lead_history(lead_id,changed_at,from_stage,to_stage,from_status,to_status) values (3,'2026-11-01 00:30','new','new','open','qualified'); insert into crm_v2.deals(contact_id,lead_id,deal_type,offer_id,created_at) values (4,3,'new_business',4,'2026-11-01 00:35'); $(chk "(select sourced_from_training from crm_v2.v_lead_funnel where lead_id=3)")"
+t_ok "student's company buys DFY recruitment as new business" "$won1 $owen_touch insert into crm_v2.leads(contact_id,business_line,source_touchpoint_id,created_at,intel_score,intel_scored_at,sourced_from_contract_id) values (4,'recruitment',3,'2026-11-01',4,'2026-11-01',1); insert into crm_v2.lead_history(lead_id,changed_at,from_stage,to_stage,from_status,to_status) values (3,'2026-11-01 00:30','new','new','open','qualified'); insert into crm_v2.deals(contact_id,lead_id,deal_type,offer_id,created_at) values (4,3,'new_business',3,'2026-11-01 00:35')"
 t_ok "won creates the enrollment"        "$won1 $(chk "exists (select 1 from crm_v2.enrollments where contract_id=1 and started_at='2026-10-04 12:05')")"
 
 echo "== Offers, fees and delivery"
@@ -103,19 +128,36 @@ t "contract offer differs from deal"     "insert into crm_v2.contracts(deal_id,o
 t "fee off the price list"               "insert into crm_v2.contracts(deal_id,offer_id,closer_rep_id,signed_at) values (1,5,2,'2026-10-04'); insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,list_amount) values (1,9,'2026-10-04',4000)"
 t "fee rule of another offer"            "insert into crm_v2.contracts(deal_id,offer_id,closer_rep_id,signed_at) values (1,5,2,'2026-10-04'); insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,list_amount) values (1,10,'2026-10-04',497)"
 t "discount without reason"              "insert into crm_v2.contracts(deal_id,offer_id,closer_rep_id,signed_at) values (1,5,2,'2026-10-04'); insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,list_amount,discount_amount) values (1,9,'2026-10-04',5000,500)"
-t "closer fee in the wrong band (9% at 120k)" "$won1 $rita_dfy insert into crm_v2.placements(contract_id,hire_role,candidate_name,first_year_comp,placed_at) values (2,'closer','C',120000,'2026-10-20'); insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,placement_id,list_amount) values (2,6,'2026-10-20',1,10800)"
-t "closer comp above the 300k cap"       "$won1 $rita_dfy insert into crm_v2.placements(contract_id,hire_role,candidate_name,first_year_comp,placed_at) values (2,'closer','C',350000,'2026-10-20'); insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,placement_id,list_amount) values (2,7,'2026-10-20',1,21000)"
 t "hire fee without a placement"         "$won1 $rita_dfy insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,list_amount) values (2,4,'2026-10-20',3000)"
 t "placement on a training contract"     "$won1 insert into crm_v2.placements(contract_id,hire_role,candidate_name,placed_at) values (1,'setter','S','2026-10-20')"
-t "closer placement without comp"        "$won1 $rita_dfy insert into crm_v2.placements(contract_id,hire_role,candidate_name,placed_at) values (2,'closer','C','2026-10-20')"
+t "closer placed without a % plan"       "$won1 $rita_dfy insert into crm_v2.placements(contract_id,hire_role,candidate_name,placed_at) values (2,'closer','C','2026-10-20')"
+t "closer plan on a setter"              "$won1 $rita_dfy insert into crm_v2.placements(contract_id,hire_role,candidate_name,fee_rule_id,placed_at) values (2,'setter','S',6,'2026-10-20')"
+t "closer fee typed by hand"             "$won1 $rita_dfy $closerA insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,placement_id,list_amount) values (2,6,'2026-10-20',1,9000)"
+t "closer earnings after the cap"        "$won1 $rita_dfy $closerA insert into crm_v2.closer_earnings(placement_id,earned_at,amount) values (1,'2026-11-01',100000); insert into crm_v2.closer_earnings(placement_id,earned_at,amount) values (1,'2026-11-02',10)"
+t "closer earnings before placed_at"     "$won1 $rita_dfy $closerA insert into crm_v2.closer_earnings(placement_id,earned_at,amount) values (1,'2026-10-19',1000)"
+t "earnings for a setter"                "$won1 $rita_dfy $setterP insert into crm_v2.closer_earnings(placement_id,earned_at,amount) values (1,'2026-11-01',1000)"
+t "completed_at typed by hand"           "$won1 $rita_dfy $closerA update crm_v2.placements set completed_at='2026-11-01' where placement_id=1"
+t "placement ended without reason"       "$won1 $rita_dfy $setterP update crm_v2.placements set ended_at='2026-10-25' where placement_id=1"
+t "closer replaced after reaching the cap" "$won1 $rita_dfy $closerA insert into crm_v2.closer_earnings(placement_id,earned_at,amount) values (1,'2026-11-01',100000); update crm_v2.placements set ended_at='2026-11-05', end_reason_code='pe_quit' where placement_id=1; insert into crm_v2.placements(contract_id,hire_role,candidate_name,placed_at,replaces_placement_id) values (2,'closer','C2','2026-11-10',1)"
+t "setter replaced after the 30 days"    "$won1 $rita_dfy $setterP update crm_v2.placements set ended_at='2026-11-25', end_reason_code='pe_quit' where placement_id=1; insert into crm_v2.placements(contract_id,hire_role,candidate_name,placed_at,replaces_placement_id) values (2,'setter','S2','2026-11-30',1)"
+t "replacement charged a new hire fee"   "$won1 $rita_dfy $setterP update crm_v2.placements set ended_at='2026-10-30', end_reason_code='pe_let_go' where placement_id=1; insert into crm_v2.placements(contract_id,hire_role,candidate_name,placed_at,replaces_placement_id) values (2,'setter','S2','2026-11-05',1); insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,placement_id,list_amount) values (2,4,'2026-11-05',2,3000)"
+t "replacement before the rep left"      "$won1 $rita_dfy $setterP insert into crm_v2.placements(contract_id,hire_role,candidate_name,placed_at,replaces_placement_id) values (2,'setter','S2','2026-11-05',1)"
+t "sales manager fee while price pending" "$won1 $rita_dfy insert into crm_v2.placements(contract_id,hire_role,candidate_name,placed_at) values (2,'sales_manager','M','2026-10-20'); insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,placement_id,list_amount) values (2,11,'2026-10-20',1,0)"
 t "enrollment churn without reason"      "$won1 update crm_v2.enrollments set status='churned', status_changed_at='2026-11-01' where contract_id=1"
-t_ok "closer hire at 120k = 6% = 7200"   "$won1 $rita_dfy insert into crm_v2.placements(contract_id,hire_role,candidate_name,first_year_comp,placed_at) values (2,'closer','C',120000,'2026-10-20'); insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,placement_id,list_amount) values (2,7,'2026-10-20',1,7200)"
+t_ok "plan A: 9% accrues, cap in one month" "$won1 $rita_dfy $closerA insert into crm_v2.closer_earnings(placement_id,earned_at,amount) values (1,'2026-10-31',60000); insert into crm_v2.closer_earnings(placement_id,earned_at,amount) values (1,'2026-11-15',55000); $(chk "(select sum(list_amount) from crm_v2.contract_fees where placement_id=1) = 9000 and (select completed_at from crm_v2.placements where placement_id=1) = '2026-11-15'")"
+t_ok "plan B: 3% accrues until 300k earned" "$won1 $rita_dfy $closerB insert into crm_v2.closer_earnings(placement_id,earned_at,amount) values (1,'2026-10-31',250000); insert into crm_v2.closer_earnings(placement_id,earned_at,amount) values (1,'2026-11-15',80000); $(chk "(select array_agg(list_amount order by contract_fee_id) from crm_v2.contract_fees where placement_id=1) = '{7500,1500}'::numeric[] and (select completed_at from crm_v2.placements where placement_id=1) is not null")"
+t_ok "closer below the cap is not completed" "$won1 $rita_dfy $closerB insert into crm_v2.closer_earnings(placement_id,earned_at,amount) values (1,'2026-10-31',120000); $(chk "(select completed_at is null and guarantee_active and accrued_fee = 3600 from crm_v2.v_placements where placement_id=1)")"
+t_ok "closer replaced before the cap, cap shared" "$won1 $rita_dfy $closerA insert into crm_v2.closer_earnings(placement_id,earned_at,amount) values (1,'2026-10-31',40000); update crm_v2.placements set ended_at='2026-11-02', end_reason_code='pe_quit' where placement_id=1; insert into crm_v2.placements(contract_id,hire_role,candidate_name,placed_at,replaces_placement_id) values (2,'closer','C2','2026-11-10',1); insert into crm_v2.closer_earnings(placement_id,earned_at,amount) values (2,'2026-11-30',70000); $(chk "(select fee_rule_id from crm_v2.placements where placement_id=2) = 6 and (select sum(accrued_fee) from crm_v2.closer_earnings) = 9000 and (select completed_at from crm_v2.placements where placement_id=2) = '2026-11-30'")"
+t_ok "setter replaced free within 30 days" "$won1 $rita_dfy $setterP update crm_v2.placements set ended_at='2026-11-10', end_reason_code='pe_quit' where placement_id=1; insert into crm_v2.placements(contract_id,hire_role,candidate_name,placed_at,replaces_placement_id) values (2,'setter','S2','2026-11-15',1); $(chk "not exists (select 1 from crm_v2.v_dq_issues where entity='placement')")"
+t_ok "sales manager placed, fee flagged as pending" "$won1 $rita_dfy insert into crm_v2.placements(contract_id,hire_role,candidate_name,placed_at) values (2,'sales_manager','M','2026-10-20'); $(chk "exists (select 1 from crm_v2.v_dq_issues where issue='hire_fee_price_pending') and (select amount is null and price_pending from crm_v2.offer_fee_rules where fee_rule_id=11)")"
 t_ok "free job post won with no payment" "insert into crm_v2.lead_history(lead_id,changed_at,from_stage,to_stage,from_status,to_status) values (2,'2026-10-01 10:30','new','new','open','qualified'); insert into crm_v2.deals(contact_id,lead_id,offer_id,created_at) values (2,2,1,'2026-10-01 10:35'); insert into crm_v2.contracts(deal_id,offer_id,closer_rep_id,signed_at) values (2,1,2,'2026-10-01 11:00'); insert into crm_v2.job_posts(contract_id,hire_role,title,published_at) values (1,'setter','S','2026-10-01 11:00'); insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,job_post_id,list_amount) values (1,1,'2026-10-01 11:00',1,0); insert into crm_v2.deal_history(deal_id,changed_at,from_stage,to_stage,from_status,to_status) values (2,'2026-10-01 11:00','closer_booked','contract_signed','open','open'),(2,'2026-10-01 11:05','contract_signed','contract_signed','open','won')"
 t_ok "cross-sell Ops after DFY"          "$won1 $rita_dfy insert into crm_v2.deals(contact_id,deal_type,parent_contract_id,offer_id,created_at) values (2,'cross_sell',2,4,'2026-11-01')"
 
 echo "== Activities"
 onb="insert into crm_v2.appointments(appointment_type,enrollment_id,host_rep_id,booking_method,booked_at,scheduled_start,scheduled_end"
-t "onboarding call 6 days after close"   "$won1 $onb) values ('onboarding_call',1,3,'self_scheduled','2026-10-04 13:00','2026-10-10 13:00','2026-10-10 14:00')"
+t "onboarding call 6 days after payment" "$won1 $onb) values ('onboarding_call',1,3,'self_scheduled','2026-10-04 13:00','2026-10-10 13:00','2026-10-10 14:00')"
+t "DFY onboarding 6 days after admin fee" "$won1 $rita_dfy $onb) values ('onboarding_call',2,3,'self_scheduled','2026-10-02 17:00','2026-10-08 17:00','2026-10-08 18:00')"
+t_ok "DFY onboarding within 5 days of admin fee" "$won1 $rita_dfy $onb,status,actual_start,ended_at,outcome) values ('onboarding_call',2,3,'self_scheduled','2026-10-02 17:00','2026-10-07 15:00','2026-10-07 16:00','showed','2026-10-07 15:00','2026-10-07 16:00','completed'); $(chk "(select onboarding_within_5d and onboarding_anchor_at = '2026-10-02 16:12' from crm_v2.v_enrollment_health where enrollment_id=2)")"
 t "second onboarding booking"            "$won1 $onb) values ('onboarding_call',1,3,'self_scheduled','2026-10-04 13:00','2026-10-06 13:00','2026-10-06 14:00'),('onboarding_call',1,3,'self_scheduled','2026-10-04 13:00','2026-10-07 13:00','2026-10-07 14:00')"
 t "closer call attached to a lead"       "insert into crm_v2.appointments(appointment_type,lead_id,host_rep_id,booking_method,booked_at,scheduled_start,scheduled_end) values ('closer_call',2,2,'self_scheduled','2026-10-01','2026-10-02','2026-10-02 01:00')"
 t "closer call with a setter outcome"    "update crm_v2.appointments set outcome='qualified' where appointment_id=2"
