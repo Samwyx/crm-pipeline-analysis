@@ -184,13 +184,17 @@ create table crm_v2.offers (
   business_line     crm_v2.business_line not null,
   customer_type     text not null check (customer_type in ('b2b', 'b2c')),
   first_value_rule  text not null check (first_value_rule in ('first_placement', 'systems_live', 'payment_and_community')),
+  -- Decision 2026-12-03: only DFY recruitment has an onboarding call and a
+  -- replacement guarantee.
+  has_onboarding             boolean not null default false,
+  has_replacement_guarantee  boolean not null default false,
   description       text,
   is_active         boolean not null default true,
   created_at        timestamptz not null default now(),
   updated_at        timestamptz not null default now()
 );
 comment on table crm_v2.offers is
-  'Products and services sold. Grain: offer. first_value_rule says what counts as the first real result (time to first value).';
+  'Products and services sold. Grain: offer. first_value_rule says what counts as the first real result (time to first value). has_onboarding: the offer has an onboarding call within 5 days of the win (CR7). has_replacement_guarantee: placements can be replaced under guarantee. Both are true only for DFY recruitment.';
 
 -- Pricing: one row per fee an offer can charge.
 create table crm_v2.offer_fee_rules (
@@ -796,7 +800,7 @@ create table crm_v2.enrollments (
 create index on crm_v2.enrollments (contact_id);
 create index on crm_v2.enrollments (status);
 comment on table crm_v2.enrollments is
-  'Delivery record for a won contract. Grain: contract. First value: recruitment = first placement; training = first cleared payment plus community join; Ops systems = systems live. Onboarding call must be held within 5 days after the first payment clears (for DFY: the $1,000 admin fee).';
+  'Delivery record for a won contract. Grain: contract. First value: recruitment = first placement; training = first cleared payment plus community join; Ops systems = systems live. Onboarding call: DFY recruitment only, held within 5 days of the win (started_at = won timestamp).';
 
 alter table crm_v2.appointments
   add constraint appointments_enrollment_fk foreign key (enrollment_id) references crm_v2.enrollments;
@@ -843,7 +847,7 @@ create table crm_v2.placements (
 create index on crm_v2.placements (contract_id, placed_at);
 create index on crm_v2.placements (root_placement_id);
 comment on table crm_v2.placements is
-  'Hires made for a recruitment customer. Grain: one placed rep. First placement = time to first value. Replacement guarantee: setters, CSMs and sales managers 30 days from placed_at; closers until the placement is completed (earnings reached the cap). A replacement points to the placement it replaces and pays no new hire fee.';
+  'Hires made for a recruitment customer. Grain: one placed rep. First placement = time to first value. Replacement guarantee (DFY recruitment only; free and DIY have none): setters, CSMs and sales managers 30 days from placed_at; closers until the placement is completed (earnings reached the cap). A replacement points to the placement it replaces and pays no new hire fee.';
 
 -- Closer earnings, reported as they accrue. Each report accrues the % fee
 -- until cumulative earnings (across the replacement chain) reach the plan cap.
@@ -1392,7 +1396,7 @@ begin
 end $$;
 
 -- Placement rules: closer plan, replacement guarantee, end reasons, completion.
---   Guarantee (decision 2026-12-02): setters, CSMs and sales managers 30 days
+--   Guarantee (decisions 2026-12-02 and 2026-12-03, DFY recruitment only): setters, CSMs and sales managers 30 days
 --   from placed_at; closers until the placement is completed (cap reached).
 create function crm_v2.check_placement(p_new crm_v2.placements, p_old crm_v2.placements, p_op text)
 returns void language plpgsql as $$
@@ -1424,6 +1428,9 @@ begin
   end if;
 
   if p_new.replaces_placement_id is not null then
+    if not (select has_replacement_guarantee from crm_v2.offers where offer_id = v_offer) then
+      raise exception 'no replacement guarantee on this offer (only DFY recruitment has one)';
+    end if;
     select * into v_prev from crm_v2.placements where placement_id = p_new.replaces_placement_id;
     if v_prev.contract_id <> p_new.contract_id or v_prev.hire_role <> p_new.hire_role then
       raise exception 'a replacement must be for the same contract and role';
@@ -1502,17 +1509,6 @@ begin
   return null;
 end $$;
 
--- First payment cleared on a contract (for DFY: the $1,000 admin fee). The
--- onboarding clock starts here; $0 contracts start at close.
-create function crm_v2.onboarding_anchor(p_contract_id bigint, p_started_at timestamptz)
-returns timestamptz language sql stable as $$
-  select coalesce((select min(resolved_at) from crm_v2.payments
-                    where contract_id = p_contract_id and txn_type = 'charge' and status = 'succeeded'),
-                  p_started_at)
-$$;
-comment on function crm_v2.onboarding_anchor(bigint, timestamptz) is
-  'Start of the 5-day onboarding window: first cleared payment of the contract (the $1,000 admin fee for DFY); close time when nothing is paid ($0 offers).';
-
 create function crm_v2.trg_delivery_before() returns trigger
 language plpgsql as $$
 declare v_line crm_v2.business_line;
@@ -1576,13 +1572,19 @@ begin
         raise exception 'rescheduled_from must point to a rescheduled appointment of the same record and type';
       end if;
     end if;
-    -- Onboarding: the first booking must be made after close and scheduled
-    -- within 5 days after the first payment cleared (DFY: the $1,000 admin fee).
-    if tg_op = 'INSERT' and new.appointment_type = 'onboarding_call' and new.rescheduled_from_appointment_id is null then
-      select e.started_at, crm_v2.onboarding_anchor(e.contract_id, e.started_at) into v_prev
-        from crm_v2.enrollments e where e.enrollment_id = new.enrollment_id;
-      if new.booked_at < v_prev.started_at or new.scheduled_start > v_prev.onboarding_anchor + interval '5 days' then
-        raise exception 'the onboarding call must be booked after close and scheduled within 5 days after the first payment (payment %, scheduled %)', v_prev.onboarding_anchor, new.scheduled_start;
+    -- Onboarding (decision 2026-12-03): only offers with has_onboarding (DFY
+    -- recruitment). The first booking must be made after the win and scheduled
+    -- within 5 days of the won timestamp (enrollments.started_at).
+    if tg_op = 'INSERT' and new.appointment_type = 'onboarding_call' then
+      select e.started_at, o.has_onboarding, o.offer_code into v_prev
+        from crm_v2.enrollments e join crm_v2.offers o on o.offer_id = e.offer_id
+       where e.enrollment_id = new.enrollment_id;
+      if not v_prev.has_onboarding then
+        raise exception 'offer % has no onboarding call (only DFY recruitment does)', v_prev.offer_code;
+      end if;
+      if new.rescheduled_from_appointment_id is null
+         and (new.booked_at < v_prev.started_at or new.scheduled_start > v_prev.started_at + interval '5 days') then
+        raise exception 'the onboarding call must be booked after the win and scheduled within 5 days of it (won %, scheduled %)', v_prev.started_at, new.scheduled_start;
       end if;
     end if;
   elsif tg_table_name = 'payment_plans' then
@@ -1836,19 +1838,19 @@ insert into crm_v2.marketing_channels (channel_code, display_name, is_paid) valu
   ('direct',           'Direct or unknown',           false);
 
 -- Nomadic Closer offer catalog (decision 2026-12-01).
-insert into crm_v2.offers (offer_code, name, business_line, customer_type, first_value_rule, description) values
-  ('rec_free_job_post', 'Free job post',            'recruitment', 'b2b', 'first_placement',
-   'Recruitment, free tier: the company posts a job at no cost.'),
-  ('rec_diy',           'DIY recruitment',          'recruitment', 'b2b', 'first_placement',
-   'Recruitment, do it yourself: $497 per job post.'),
-  ('rec_dfy',           'DFY recruitment',          'recruitment', 'b2b', 'first_placement',
-   'Recruitment, done for you: $1,000 admin fee to open the account, then a fee per hire (closers: 9% of earnings up to $100k earned, or 3% up to $300k earned).'),
-  ('ops_dfy_systems',   'DFY Ops systems',          'operations',  'b2b', 'systems_live',
-   'Done-for-you sales operations systems, $5,000 per month, recurring. Sold as a cross-sell to recruitment customers.'),
-  ('trn_sales_training_5k', 'Sales training ($5k)', 'training',    'b2c', 'payment_and_community',
-   'Sales coaching and training program, $5,000.'),
-  ('trn_training_program_497', 'Training program ($497)', 'training', 'b2c', 'payment_and_community',
-   'Entry training program, $497.');
+insert into crm_v2.offers (offer_code, name, business_line, customer_type, first_value_rule, has_onboarding, has_replacement_guarantee, description) values
+  ('rec_free_job_post', 'Free job post',            'recruitment', 'b2b', 'first_placement', false, false,
+   'Recruitment, free tier: the company posts a job at no cost. No onboarding call, no replacement guarantee.'),
+  ('rec_diy',           'DIY recruitment',          'recruitment', 'b2b', 'first_placement', false, false,
+   'Recruitment, do it yourself: $497 per job post. No onboarding call, no replacement guarantee.'),
+  ('rec_dfy',           'DFY recruitment',          'recruitment', 'b2b', 'first_placement', true,  true,
+   'Recruitment, done for you: $1,000 admin fee to open the account, then a fee per hire (setter $3k, CSM $5k, sales manager $5k; closers: 9% of earnings up to $100k earned, or 3% up to $300k earned). Onboarding call within 5 days of the win; replacement guarantee.'),
+  ('ops_dfy_systems',   'DFY Ops systems',          'operations',  'b2b', 'systems_live', false, false,
+   'Done-for-you sales operations systems, $5,000 per month, recurring. Cross-sell after recruitment, new business otherwise. No onboarding call.'),
+  ('trn_sales_training_5k', 'Sales training ($5k)', 'training',    'b2c', 'payment_and_community', false, false,
+   'Sales coaching and training program, $5,000. No onboarding call.'),
+  ('trn_training_program_497', 'Training program ($497)', 'training', 'b2c', 'payment_and_community', false, false,
+   'Entry training program, $497. No onboarding call.');
 -- offer_id follows the order above: 1 free job post, 2 DIY, 3 DFY, 4 Ops systems, 5 training 5k, 6 training 497.
 
 insert into crm_v2.offer_fee_rules (offer_id, fee_code, fee_type, hire_role, amount, percent_rate, earnings_cap, price_pending, description)
@@ -1864,7 +1866,7 @@ select o.offer_id, v.fee_code, v.fee_type::crm_v2.fee_type, v.hire_role::crm_v2.
     (8, 'ops_dfy_systems',          'ops_monthly_fee',       'monthly_recurring', null,         5000.00, null,       null,  false, 'DFY Ops systems: $5,000 per month.'),
     (9, 'trn_sales_training_5k',    'training_5k_fee',       'signing_flat',      null,         5000.00, null,       null,  false, 'Sales training: $5,000 (payment plans allowed).'),
     (10, 'trn_training_program_497', 'training_497_fee',     'signing_flat',      null,          497.00, null,       null,  false, 'Training program: $497.'),
-    (11, 'rec_dfy',                 'dfy_hire_sales_manager','per_hire_flat',     'sales_manager',  null, null,       null,  true,  'DFY: fee per sales manager hired. PRICE NOT SET YET (price_pending). 30-day replacement guarantee.')
+    (11, 'rec_dfy',                 'dfy_hire_sales_manager','per_hire_flat',     'sales_manager', 5000.00, null,     null,  false, 'DFY: $5,000 upfront per sales manager hired (Samuel, 2026-12-03). 30-day replacement guarantee.')
   ) as v(seq, offer_code, fee_code, fee_type, hire_role, amount, percent_rate, earnings_cap, price_pending, description)
   join crm_v2.offers o on o.offer_code = v.offer_code
  order by v.seq;   -- keeps fee_rule_id in this order (1 to 11)
@@ -2303,8 +2305,8 @@ comment on view crm_v2.v_contract_roots is
 --     recruitment offers (free, DIY, DFY): first placement placed_at
 --     training offers: first cleared payment AND community join (the later of the two)
 --     Ops systems: systems_live_at, the day the systems go live (confirmed 2026-12-02)
---   Onboarding (decision 2026-12-02): the onboarding call must happen within 5
---   days AFTER the first payment clears (DFY: the $1,000 admin fee). That is CR7.
+--   Onboarding (decision 2026-12-03): only DFY recruitment has an onboarding
+--   call. It must happen within 5 days of the win (won timestamp). That is CR7.
 create view crm_v2.v_enrollment_health as
 with pay as (
   select contract_id, min(resolved_at) as first_payment_at
@@ -2341,11 +2343,11 @@ select e.enrollment_id,
        o.offer_code,
        o.business_line,
        o.first_value_rule,
+       o.has_onboarding,
        d.deal_type,
        r.root_contract_id,
        e.started_at                                                        as won_at,
        crm_v2.biz_month(e.started_at)                                      as won_month,
-       crm_v2.onboarding_anchor(e.contract_id, e.started_at)               as onboarding_anchor_at,
        e.status,
        e.status_changed_at,
        e.status_reason_code,
@@ -2353,8 +2355,9 @@ select e.enrollment_id,
        onb.onboarding_booked_at,
        onb.onboarding_held_at,
        coalesce(onb.onboarding_no_shows, 0)                                as onboarding_no_shows,
-       coalesce(onb.onboarding_held_at <= crm_v2.onboarding_anchor(e.contract_id, e.started_at) + interval '5 days', false) as onboarding_within_5d,
-       crm_v2.days_between(crm_v2.onboarding_anchor(e.contract_id, e.started_at), onb.onboarding_held_at) as days_to_onboarding_call,
+       case when o.has_onboarding
+            then coalesce(onb.onboarding_held_at <= e.started_at + interval '5 days', false) end as onboarding_within_5d,
+       crm_v2.days_between(e.started_at, onb.onboarding_held_at)           as days_to_onboarding_call,
        pay.first_payment_at,
        e.community_joined_at,
        plc.first_placement_at,
@@ -2373,7 +2376,7 @@ select e.enrollment_id,
   left join plc on plc.contract_id = e.contract_id
   left join onb on onb.enrollment_id = e.enrollment_id;
 comment on view crm_v2.v_enrollment_health is
-  'Grain: enrollment. Onboarding success (call held within 5 days after the first payment, the $1,000 admin fee for DFY), time to first value by offer rule, churn before first value.';
+  'Grain: enrollment. Onboarding success for DFY recruitment only (call held within 5 days of the win; NULL for offers without onboarding), time to first value by offer rule, churn before first value.';
 
 -- 12j2. Placements: closer earnings toward the cap, accrued fee, completion and guarantee.
 create view crm_v2.v_placements as
@@ -2413,17 +2416,21 @@ select p.placement_id,
        crm_v2.days_between(p.placed_at, p.completed_at)                    as days_to_complete,
        p.ended_at,
        p.end_reason_code,
-       case when p.hire_role = 'closer' then p.completed_at
+       ofr.has_replacement_guarantee                                       as has_guarantee,
+       case when not ofr.has_replacement_guarantee then null
+            when p.hire_role = 'closer' then p.completed_at
             else p.placed_at + interval '30 days' end                      as guarantee_ends_at,
-       case when p.hire_role = 'closer' then p.completed_at is null
-            else now() <= p.placed_at + interval '30 days' end             as guarantee_active,
-       p.ended_at is not null
+       ofr.has_replacement_guarantee
+         and case when p.hire_role = 'closer' then p.completed_at is null and p.ended_at is null
+                  else p.ended_at is null and now() <= p.placed_at + interval '30 days' end as guarantee_active,
+       ofr.has_replacement_guarantee and p.ended_at is not null
          and case when p.hire_role = 'closer' then p.completed_at is null
                   else p.ended_at <= p.placed_at + interval '30 days' end  as left_under_guarantee,
        exists (select 1 from crm_v2.placements x where x.replaces_placement_id = p.placement_id) as was_replaced,
        rf.price_pending                                                    as role_fee_price_pending
   from crm_v2.placements p
   join crm_v2.contracts k on k.contract_id = p.contract_id
+  join crm_v2.offers ofr  on ofr.offer_id = k.offer_id
   left join crm_v2.offer_fee_rules r on r.fee_rule_id = p.fee_rule_id
   left join chain c on c.root_placement_id = p.root_placement_id
   left join own o   on o.placement_id = p.placement_id
@@ -2431,7 +2438,7 @@ select p.placement_id,
   left join crm_v2.offer_fee_rules rf
          on rf.offer_id = k.offer_id and rf.fee_type = 'per_hire_flat' and rf.hire_role = p.hire_role;
 comment on view crm_v2.v_placements is
-  'Grain: placement. Closers: earnings toward the plan cap (shared across a replacement chain), fee accrued so far, completion when the cap is reached, max fee = rate x cap. Guarantee: 30 days for setters, CSMs and sales managers; until completion for closers.';
+  'Grain: placement. Closers: earnings toward the plan cap (shared across a replacement chain), fee accrued so far, completion when the cap is reached, max fee = rate x cap. Guarantee (DFY recruitment only, decision 2026-12-03): 30 days for setters, CSMs and sales managers; until completion for closers. Free and DIY placements have no guarantee (has_guarantee false, guarantee columns NULL or false).';
 
 -- 12k. Bowtie lifecycle per contact (derived, forward only).
 create view crm_v2.v_contact_lifecycle as
@@ -2570,15 +2577,15 @@ comment on view crm_v2.v_bowtie_left_monthly is
   'Grain: month. Left side of the bowtie. VM = volume, CR = conversion (output / input), dt = median time between steps. CR1 on the contact cohort of the month; CR2 to CR6 on the lead cohort of the month (later steps counted whenever they happen).';
 
 -- 12n. Bowtie right side by win cohort (new_business wins in the month).
---   CR7 onboarding success = onboarding call held within 5 days after the first
---       payment (DFY: the $1,000 admin fee) / wins (decision 2026-12-02)
+--   CR7 onboarding success = DFY recruitment wins with the onboarding call held
+--       within 5 days of the win / DFY recruitment wins (decision 2026-12-03)
 --   CR8 GRR  = (committed - refunds - net chargebacks - written-off defaults on the original contract) / committed
 --   CR9 expansion = (usage fees after signing + won upsell and cross-sell contracts, net of their losses) / started revenue
 --   NRR = (committed - original losses + net expansion) / committed
 --   No time window on expansion (decision 2026-12-01): cumulative to date.
 create view crm_v2.v_bowtie_right_monthly as
 with root as (
-  select eh.contract_id, eh.won_month, eh.won_at, eh.onboarding_within_5d, eh.first_value_at,
+  select eh.contract_id, eh.won_month, eh.won_at, eh.has_onboarding, eh.onboarding_within_5d, eh.first_value_at,
          eh.days_to_first_value, eh.churned_before_first_value, f.signing_value,
          f.refunded + f.charged_back - f.chargeback_reversed + f.written_off as root_losses,
          f.usage_fees_after_signing as root_usage, f.net_cash_collected as root_cash
@@ -2600,8 +2607,10 @@ with root as (
 select root.won_month                                                         as cohort_month,
        count(*)                                                               as vm6_customers,
        sum(root.signing_value)                                                as vm7_committed_revenue,
+       count(*) filter (where root.has_onboarding)                            as dfy_recruitment_customers,
        count(*) filter (where root.onboarding_within_5d)                      as onboarding_calls_within_5d,
-       round(count(*) filter (where root.onboarding_within_5d)::numeric / count(*), 4)   as cr7_onboarding_success,
+       round(count(*) filter (where root.onboarding_within_5d)::numeric
+             / nullif(count(*) filter (where root.has_onboarding), 0), 4)     as cr7_onboarding_success,
        round(count(*) filter (where root.first_value_at is not null)::numeric / count(*), 4) as reached_first_value_rate,
        round((percentile_cont(0.5) within group (order by root.days_to_first_value))::numeric, 2) as dt7_median_days_to_first_value,
        sum(root.signing_value) - coalesce(sum(root.signing_value) filter (where root.churned_before_first_value), 0) as vm8_started_revenue,
@@ -2620,7 +2629,7 @@ select root.won_month                                                         as
   left join exp e on e.root_contract_id = root.contract_id
  group by root.won_month;
 comment on view crm_v2.v_bowtie_right_monthly is
-  'Grain: win cohort month (new_business). Right side of the bowtie: CR7 onboarding success (onboarding call within 5 days after the first payment), first value and time to first value, CR8 GRR, CR9 expansion, NRR, net cash and LTV. Expansion has no time window and includes usage fees (extra hires, job posts, months) plus upsell and cross-sell contracts.';
+  'Grain: win cohort month (new_business). Right side of the bowtie: CR7 onboarding success (DFY recruitment only: onboarding call within 5 days of the win / DFY recruitment customers; NULL in months with none), first value and time to first value, CR8 GRR, CR9 expansion, NRR, net cash and LTV. Expansion has no time window and includes usage fees (extra hires, job posts, months) plus upsell and cross-sell contracts.';
 
 -- 12o. Follow-up effectiveness, deal grain.
 --   Eligible = deals that entered "awaiting decision" (opportunity not decided
@@ -3022,9 +3031,9 @@ select 'plan_total_mismatch', 'contract', k.contract_id, 'payment plan does not 
   from crm_v2.v_contract_financials k
  where k.status = 'active' and k.signing_value > 0 and k.schedule_gap <> 0
 union all
-select 'onboarding_call_late', 'enrollment', e.enrollment_id, 'onboarding call not held within 5 days after the first payment'
+select 'onboarding_call_late', 'enrollment', e.enrollment_id, 'DFY recruitment onboarding call not held within 5 days of the win'
   from crm_v2.v_enrollment_health e
- where not e.onboarding_within_5d and e.onboarding_anchor_at < now() - interval '5 days'
+ where e.has_onboarding and not e.onboarding_within_5d and e.won_at < now() - interval '5 days'
 union all
 select 'community_not_joined', 'enrollment', e.enrollment_id, 'training customer has not joined the community 7 days after close'
   from crm_v2.v_enrollment_health e

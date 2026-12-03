@@ -2,7 +2,7 @@
 
 Business decisions for CRM Analytics v2. Each one is built into the schema, views and tests.
 
-Decisions 1 to 6 (2026-11-29) were made on the first version of the model. On 2026-12-01 the model was rebuilt on HubSpot's layers and the Winning by Design bowtie (decisions 7 to 22). On 2026-12-02 Samuel answered the open assumptions (decisions 23 to 29); rows they replace are marked superseded. Decisions 1 to 6 still hold; where their text below says "opportunity" or "stage won", read "deal" and "deal status won".
+Decisions 1 to 6 (2026-11-29) were made on the first version of the model. On 2026-12-01 the model was rebuilt on HubSpot's layers and the Winning by Design bowtie (decisions 7 to 22). On 2026-12-02 Samuel answered the open assumptions (decisions 23 to 29), and on 2026-12-03 he answered the follow-up questions (decisions 30 to 33); rows they replace are marked superseded. Decisions 1 to 6 still hold; where their text below says "opportunity" or "stage won", read "deal" and "deal status won".
 
 | # | Date | Topic | Decision |
 |---|---|---|---|
@@ -22,7 +22,7 @@ Decisions 1 to 6 (2026-11-29) were made on the first version of the model. On 20
 | 14 | 2026-12-01 | MQL and SAL | MQL = hand-raise plus intel score 2 or more, set automatically. SAL is a timestamp only |
 | 15 | 2026-12-01 | Opportunity | Starts at the held closer call, unless the call outcome is disqualified or not interested |
 | 16 | 2026-12-01 | Awaiting decision | An opportunity with no decision within 24h of the held closer call (unless disqualified or not interested) |
-| 17 | 2026-12-01 | Enrollments and onboarding | One enrollment per won contract, with a single onboarding call. The 5-day clock now starts at the first payment (see 26) |
+| 17 | 2026-12-01 | Enrollments and onboarding | One enrollment per won contract. Single onboarding call, now DFY recruitment only, within 5 days of the win (see 31) |
 | 18 | 2026-12-01 | Expansion deal types | `upsell` and `cross_sell`, following the offer ladder, with no time window. Training ladder corrected by 24 and 29 |
 | 19 | 2026-12-01 | Offer catalog | Nomadic Closer offers and prices seeded into `offers` and `offer_fee_rules` |
 | 20 | 2026-12-01 | Closer fee (assumption) | SUPERSEDED by 23. Was: 9% or 6% of first-year comp in two comp bands |
@@ -31,10 +31,14 @@ Decisions 1 to 6 (2026-11-29) were made on the first version of the model. On 20
 | 23 | 2026-12-02 | Closer fee | Two plans: 9% of the closer's earnings until $100k earned, or 3% until $300k earned. Fee accrues as the closer earns; placement completed when the cap is reached |
 | 24 | 2026-12-02 | Training upsell direction | Only $497 program to $5k training is an upsell. $5k to $497 is not |
 | 25 | 2026-12-02 | Ops first value | The day the systems go live (`systems_live_at`). Confirmed |
-| 26 | 2026-12-02 | Onboarding success (CR7) | Onboarding call held within 5 days after the first payment (DFY: the $1,000 admin fee). Replaces the 30-day window |
-| 27 | 2026-12-02 | Replacement guarantee | Setters, sales managers and CSMs: 30 days. Closers: until the closer reaches the earnings cap |
-| 28 | 2026-12-02 | Sales manager hire | New hire type `sales_manager`. Fee unknown: rule seeded with a NULL amount and `price_pending` |
+| 26 | 2026-12-02 | Onboarding success (CR7) | SUPERSEDED by 31. Was: onboarding call within 5 days after the first payment, for every offer |
+| 27 | 2026-12-02 | Replacement guarantee | Setters, sales managers and CSMs: 30 days. Closers: until the closer reaches the earnings cap. Scope narrowed to DFY only by 32 |
+| 28 | 2026-12-02 | Sales manager hire | New hire type `sales_manager`. Fee part SUPERSEDED by 33 (was: NULL amount, `price_pending`) |
 | 29 | 2026-12-02 | Training student's company buys | A training student's company buying recruitment (free, DIY or DFY) or Ops systems is NEW BUSINESS, not expansion. The buyer can be a different contact |
+| 30 | 2026-12-03 | Replacement closer | Confirmed: a replacement closer continues the same plan and cap |
+| 31 | 2026-12-03 | Onboarding | Only DFY recruitment has an onboarding call. It must happen within 5 days of the win (won timestamp). CR7 = DFY recruitment only |
+| 32 | 2026-12-03 | Guarantee scope | The replacement guarantee is for DFY placements only. Free and DIY have none |
+| 33 | 2026-12-03 | Sales manager fee | $5,000 upfront per sales manager hired, like a CSM |
 
 ## 1. Won = contract signed and first payment cleared
 
@@ -192,7 +196,7 @@ Lifecycle `opportunity` and `v_deal_funnel.is_opportunity` start at the first cl
 - Winning a deal creates its `enrollments` row automatically (`started_at` = won time).
 - New appointment type `onboarding_call`, attached to the enrollment.
 - Single call: only one original onboarding booking per enrollment (unique index). Reschedules chain from it.
-- Within 5 days: the original booking must be made after close and scheduled within 5 days of the first payment (trigger; changed on 2026-12-02, see 26). A reschedule may go past day 5, so real life can still be recorded; `v_dq_issues` flags `onboarding_call_late` and `v_bowtie_right_monthly` reports it as CR7 (decision 26).
+- Within 5 days: the original booking must be made after the win and scheduled within 5 days of the win (trigger; changed on 2026-12-02 and again on 2026-12-03, see 31). Only DFY recruitment has an onboarding call. A reschedule may go past day 5, so real life can still be recorded; `v_dq_issues` flags `onboarding_call_late` and `v_bowtie_right_monthly` reports it as CR7 (decision 26).
 
 ## 18. Upsell and cross-sell per the offer ladder, no time window (2026-12-01)
 
@@ -248,7 +252,7 @@ Samuel corrected decision 20: "9% capped at $100k" and "3% capped at $300k" (not
 - Each earnings row creates its own `contract_fees` row automatically (linked by `closer_earning_id`). Closer fees cannot be typed by hand.
 - `placements.completed_at` is set by the trigger when cumulative earnings reach the cap. It cannot be typed.
 - `v_placements` shows earnings toward the cap, the fee accrued, the max fee, completion and days to complete.
-- Assumption to confirm: if a closer is replaced under the guarantee, the replacement continues the same plan and cap (earnings of the chain are added up), so the customer never pays more than rate x cap per closer seat.
+- If a closer is replaced under the guarantee, the replacement continues the same plan and cap (earnings of the chain are added up), so the customer never pays more than rate x cap per closer seat. Confirmed by Samuel on 2026-12-03 (decision 30).
 
 ## 24. Training upsell direction (2026-12-02)
 
@@ -258,13 +262,13 @@ Only $497 program to $5k training is an upsell. $5k to $497 is not, so that ladd
 
 Confirmed: first value for DFY Ops systems is the day the systems go live (`enrollments.systems_live_at`).
 
-## 26. Onboarding success (CR7) within 5 days of the first payment (2026-12-02)
+## 26. Onboarding success (CR7) within 5 days of the first payment (2026-12-02), SUPERSEDED by 31
 
 - The onboarding call must happen within the first 5 days after the $1,000 admin fee is paid. This replaces the 30-day first value window.
 - `crm_v2.onboarding_anchor()` = first succeeded charge on the contract (the admin fee for DFY). For $0 offers (free job post) it falls back to close time.
 - The booking trigger checks the original onboarding booking against this anchor. `v_enrollment_health.onboarding_within_5d` and `days_to_onboarding_call` are measured from it, `v_bowtie_right_monthly.cr7_onboarding_success` = onboarding calls held within 5 days / customers, and `v_dq_issues.onboarding_call_late` uses it too.
 - `first_value_within_30d` and `activated_within_30d` were removed. `reached_first_value_rate` and median days to first value stay as delivery metrics.
-- Assumption to confirm: the same anchor (first cleared payment) is used for every offer, not only DFY.
+- Assumption to confirm (answered by 31): the same anchor (first cleared payment) is used for every offer, not only DFY. Samuel: the window starts at the win, and only DFY recruitment has onboarding. `onboarding_anchor()` was removed.
 
 ## 27. Replacement guarantee (2026-12-02)
 
@@ -272,11 +276,11 @@ Confirmed: first value for DFY Ops systems is the day the systems go live (`enro
 - Closers: guarantee until the closer reaches the plan cap. After the cap (`completed_at` set), no replacement.
 - `placements` gets `ended_at` and `end_reason_code` (new reason category `placement_end`: `pe_quit`, `pe_let_go`, `pe_no_start`) and `replaces_placement_id` (one replacement per placement). A trigger checks the guarantee: same contract and role, the replaced rep left first, non-closers left within 30 days of placement, closers had not reached the cap.
 - A replacement is not charged a new hire fee (the fee trigger refuses it). `v_placements` shows `guarantee_ends_at`, `guarantee_active`, `left_under_guarantee` and `was_replaced`; `v_dq_issues.replacement_owed` flags reps that left under guarantee without a replacement.
-- Assumption to confirm: the guarantee rules apply to placements on any recruitment offer, not only DFY.
+- Assumption to confirm (answered by 32): the guarantee rules apply to placements on any recruitment offer. Samuel: DFY only.
 
-## 28. Sales manager hire type (2026-12-02)
+## 28. Sales manager hire type (2026-12-02), fee SUPERSEDED by 33
 
-`hire_role` now includes `sales_manager`. Its fee is unknown, so rule `dfy_hire_sales_manager` is seeded with amount NULL and `price_pending = true`. No fee can be charged against it (the trigger refuses it), and `v_dq_issues.hire_fee_price_pending` flags each sales manager placement until the price is set. Nothing was invented.
+`hire_role` now includes `sales_manager`. Its fee is unknown, so rule `dfy_hire_sales_manager` is seeded with amount NULL and `price_pending = true`. No fee can be charged against it (the trigger refuses it), and `v_dq_issues.hire_fee_price_pending` flags each sales manager placement until the price is set. Nothing was invented. Samuel set the price on 2026-12-03 (decision 33).
 
 ## 29. A training student's company buying is new business (2026-12-02)
 
@@ -287,3 +291,33 @@ Samuel: if a training (B2C) student's company buys recruitment (free, DIY or DFY
 - The company buyer is their own contact with their own lead and `new_business` deal (the deal contact must match the lead contact, so the buyer can be different from the student).
 - New column `leads.sourced_from_contract_id` links that lead to the student's training contract. It must point to a training contract signed before the lead, and the lead must be for recruitment or operations. `v_lead_funnel.sourced_from_training` reports these leads; they count as new customers in CAC and new business in the bowtie, not as expansion.
 - If the student referred the buyer, a `referral` touch from the student also makes the student an evangelist (decision 13).
+
+## 30. Replacement closer keeps the plan and cap (2026-12-03)
+
+Samuel confirmed the assumption in decision 23: a replacement closer continues the same plan and the same cap. No model change; the rule was already built (the replacement inherits `fee_rule_id`, and earnings of the whole replacement chain count toward one cap).
+
+## 31. Onboarding: DFY recruitment only, within 5 days of the win (2026-12-03)
+
+Samuel: the 5-day window starts when the deal is won, and only DFY recruitment has onboarding. Free job post, DIY, both trainings and DFY Ops systems have no onboarding call.
+
+**In the model.**
+- New flag `offers.has_onboarding`, true only for `rec_dfy`.
+- The appointment trigger refuses any `onboarding_call` for an enrollment whose offer has no onboarding. The original booking must be made after the win and scheduled within 5 days of `enrollments.started_at` (the won timestamp). Reschedules may still pass day 5.
+- `crm_v2.onboarding_anchor()` was removed.
+- `v_enrollment_health`: new column `has_onboarding`; `onboarding_within_5d` is NULL for offers without onboarding; `days_to_onboarding_call` is counted from the win.
+- `v_bowtie_right_monthly`: new column `dfy_recruitment_customers`; `cr7_onboarding_success` = DFY recruitment customers with the call held within 5 days of the win / DFY recruitment customers (NULL in a month with none).
+- `v_dq_issues.onboarding_call_late` only checks DFY recruitment enrollments.
+
+## 32. Replacement guarantee: DFY only (2026-12-03)
+
+Samuel: the replacement guarantee is only for DFY. Free job post and DIY placements have no guarantee.
+
+**In the model.**
+- New flag `offers.has_replacement_guarantee`, true only for `rec_dfy`.
+- The placement trigger refuses a replacement (`replaces_placement_id`) on an offer without the guarantee.
+- `v_placements`: new column `has_guarantee`; for free and DIY placements `guarantee_ends_at` is NULL and `guarantee_active` and `left_under_guarantee` are false. `guarantee_active` is also false once the rep has left.
+- `v_dq_issues.replacement_owed` therefore only flags DFY placements (it reads `left_under_guarantee`).
+
+## 33. Sales manager fee: $5,000 (2026-12-03)
+
+Samuel: the sales manager hire fee is $5,000 upfront, like a CSM. Rule `dfy_hire_sales_manager` now has amount 5,000 and `price_pending = false`. The `price_pending` column and the `hire_fee_price_pending` check stay in the model for any future fee that is agreed before its price is known; no rule uses them today.
