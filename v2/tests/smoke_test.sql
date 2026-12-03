@@ -15,11 +15,13 @@
 --                free under the 30-day guarantee > closer on plan A (9% of
 --                earnings until $100k earned) reaches the cap in November
 --                ($9,000 total fee, placement completed) > sales manager hired
---                (fee not priced yet: expected DQ row hire_fee_price_pending)
+--                ($5,000) > onboarding call within 5 days of the win (only DFY
+--                recruitment has one)
 --                > cross-sell DFY Ops systems ($5k / month)
 --   Nina         lost at stage connected ("not interested" on the first reply)
 --   Omar         no-show on the setter call, then disqualified
 --   Fred  (B2B)  organic search booking + intel 3 skips the setter > free job post ($0, won without payment)
+--                > hires a setter through it (no hire fee, no guarantee, no onboarding call)
 --   Gina         awaiting decision after the closer call > follow-up on time > lost on price
 --   Hugo         open deal, closer call next week (pipeline forecast)
 --   Owen  (B2B)  Luis's boss: Luis refers him, his company buys DFY Ops systems.
@@ -134,10 +136,7 @@ insert into crm_v2.payments (contract_id, installment_id, txn_type, status, amou
 insert into crm_v2.deal_history (deal_id, changed_at, from_stage, to_stage, from_status, to_status, changed_by_rep_id) values
   (1, '2026-10-09 13:00', 'closer_held', 'contract_signed', 'open', 'open', 2),
   (1, '2026-10-09 13:15', 'contract_signed', 'contract_signed', 'open', 'won', 2);
--- delivery: enrollment 1 was created by the won trigger. Onboarding clock starts at the first payment (10-09 13:10).
-insert into crm_v2.appointments (appointment_type, enrollment_id, host_rep_id, booking_method, booked_by_rep_id, booked_at, scheduled_start, scheduled_end) values
-  ('onboarding_call', 1, 3, 'rep_booked', 3, '2026-10-09 14:00', '2026-10-12 16:00', '2026-10-12 16:45');      -- appt 5
-update crm_v2.appointments set status = 'showed', actual_start = '2026-10-12 16:00', ended_at = '2026-10-12 16:40', outcome = 'completed' where appointment_id = 5;
+-- delivery: enrollment 1 was created by the won trigger. Training has no onboarding call (only DFY recruitment does).
 update crm_v2.enrollments set community_joined_at = '2026-10-09 20:00' where enrollment_id = 1;
 
 -- Luis upsell: $497 program to the $5k training (the only training upsell), deal 2, on a payment plan
@@ -161,9 +160,6 @@ insert into crm_v2.deal_history (deal_id, changed_at, from_stage, to_stage, from
   (2, '2026-11-02 16:25', 'closer_booked', 'closer_held', 'open', 'open', 2),
   (2, '2026-11-02 16:30', 'closer_held', 'contract_signed', 'open', 'open', 2),
   (2, '2026-11-02 16:40', 'contract_signed', 'contract_signed', 'open', 'won', 2);
-insert into crm_v2.appointments (appointment_type, enrollment_id, host_rep_id, booking_method, booked_by_rep_id, booked_at, scheduled_start, scheduled_end,
-                                 status, actual_start, ended_at, outcome) values
-  ('onboarding_call', 2, 3, 'rep_booked', 3, '2026-11-02 17:00', '2026-11-04 15:00', '2026-11-04 15:30', 'showed', '2026-11-04 15:00', '2026-11-04 15:25', 'completed');
 update crm_v2.enrollments set community_joined_at = '2026-11-02 17:00' where enrollment_id = 2;
 
 -- Rita: referral from a non-client partner, skips the setter, DFY recruitment
@@ -206,9 +202,11 @@ select 3, 2, 'closer', 'Cleo Closer', fee_rule_id, '2026-11-02 12:00' from crm_v
 insert into crm_v2.closer_earnings (placement_id, earned_at, amount, source) values
   (3, '2026-11-15 18:00', 60000, 'customer report'),     -- 9% x 60,000 = 5,400
   (3, '2026-11-29 18:00', 55000, 'customer report');     -- only 40,000 counts: 3,600, cap reached, placement completed
--- Sales manager placed; the fee is not priced yet (price_pending), so no fee row and a DQ flag.
+-- Sales manager placed: $5,000 upfront, like a CSM (Samuel, 2026-12-03).
 insert into crm_v2.placements (contract_id, hire_role, candidate_name, placed_at) values
   (3, 'sales_manager', 'Max Manager', '2026-11-20 12:00');                                                    -- placement 4
+insert into crm_v2.contract_fees (contract_id, fee_rule_id, incurred_at, placement_id, list_amount)
+select 3, fee_rule_id, '2026-11-20 12:00', 4, 5000 from crm_v2.offer_fee_rules where fee_code = 'dfy_hire_sales_manager';
 insert into crm_v2.payments (contract_id, contract_fee_id, txn_type, status, amount, attempted_at, resolved_at, processor_txn_id)
 select 3, f.contract_fee_id, 'charge', 'succeeded', f.list_amount, f.incurred_at + interval '1 day', f.incurred_at + interval '1 day 5 minutes', 'ch_fee_' || f.contract_fee_id
   from crm_v2.contract_fees f where f.contract_id = 3 and f.placement_id is not null;
@@ -231,9 +229,6 @@ insert into crm_v2.deal_history (deal_id, changed_at, from_stage, to_stage, from
   (4, '2026-11-16 14:50', 'closer_booked', 'closer_held', 'open', 'open', 2),
   (4, '2026-11-16 15:00', 'closer_held', 'contract_signed', 'open', 'open', 2),
   (4, '2026-11-16 15:10', 'contract_signed', 'contract_signed', 'open', 'won', 2);
-insert into crm_v2.appointments (appointment_type, enrollment_id, host_rep_id, booking_method, booked_by_rep_id, booked_at, scheduled_start, scheduled_end,
-                                 status, actual_start, ended_at, outcome) values
-  ('onboarding_call', 4, 3, 'rep_booked', 3, '2026-11-16 16:00', '2026-11-18 11:00', '2026-11-18 12:00', 'showed', '2026-11-18 11:00', '2026-11-18 11:55', 'completed');
 update crm_v2.enrollments set systems_live_at = '2026-11-25 12:00' where enrollment_id = 4;
 insert into crm_v2.contract_fees (contract_id, fee_rule_id, incurred_at, billing_month, list_amount)
 select 4, fee_rule_id, '2026-11-30 00:00', '2026-12-01', 5000 from crm_v2.offer_fee_rules where fee_code = 'ops_monthly_fee';
@@ -275,9 +270,10 @@ insert into crm_v2.deal_history (deal_id, changed_at, from_stage, to_stage, from
   (5, '2026-11-04 11:30', 'closer_booked', 'closer_held', 'open', 'open', 2),
   (5, '2026-11-04 12:00', 'closer_held', 'contract_signed', 'open', 'open', 2),
   (5, '2026-11-04 12:05', 'contract_signed', 'contract_signed', 'open', 'won', 2);
-insert into crm_v2.appointments (appointment_type, enrollment_id, host_rep_id, booking_method, booked_by_rep_id, booked_at, scheduled_start, scheduled_end,
-                                 status, actual_start, ended_at, outcome) values
-  ('onboarding_call', 5, 3, 'rep_booked', 3, '2026-11-04 13:00', '2026-11-06 10:00', '2026-11-06 10:30', 'showed', '2026-11-06 10:00', '2026-11-06 10:30', 'completed');
+-- No onboarding call on the free job post. Fred hires a setter through his post;
+-- free posts have no replacement guarantee and no hire fee.
+insert into crm_v2.placements (contract_id, job_post_id, hire_role, candidate_name, placed_at) values
+  (5, 3, 'setter', 'Fay Setter', '2026-11-20 12:00');                                                          -- placement 5
 
 -- Gina: awaiting decision, follow-up on time, lost on price
 insert into crm_v2.outreach_attempts (lead_id, rep_id, channel, direction, attempted_at, connected) values
@@ -350,10 +346,6 @@ insert into crm_v2.deal_history (deal_id, changed_at, from_stage, to_stage, from
   (8, '2026-11-21 14:55', 'closer_booked', 'closer_held', 'open', 'open', 2),
   (8, '2026-11-21 15:00', 'closer_held', 'contract_signed', 'open', 'open', 2),
   (8, '2026-11-21 15:10', 'contract_signed', 'contract_signed', 'open', 'won', 2);
-insert into crm_v2.appointments (appointment_type, enrollment_id, host_rep_id, booking_method, booked_by_rep_id, booked_at, scheduled_start, scheduled_end,
-                                 status, actual_start, ended_at, outcome)
-select 'onboarding_call', e.enrollment_id, 3, 'rep_booked', 3, '2026-11-21 16:00', '2026-11-24 11:00', '2026-11-24 12:00', 'showed', '2026-11-24 11:00', '2026-11-24 11:50', 'completed'
-  from crm_v2.enrollments e where e.contract_id = 6;
 update crm_v2.enrollments set systems_live_at = '2026-11-30 12:00' where contract_id = 6;
 
 -- Rep pay -----------------------------------------------------------------
@@ -378,11 +370,11 @@ select contact_id, lifecycle_stage, is_non_client_evangelist, people_referred,
        mql_at is not null as mql, sql_at is not null as sql, opportunity_at is not null as opp, customer_at is not null as customer, active_at is not null as active
   from crm_v2.v_contact_lifecycle order by contact_id;
 \echo '== enrollment health (time to first value)'
-select enrollment_id, offer_code, deal_type, onboarding_anchor_at, onboarding_within_5d, days_to_onboarding_call, first_value_at, days_to_first_value
+select enrollment_id, offer_code, deal_type, has_onboarding, onboarding_within_5d, days_to_onboarding_call, first_value_at, days_to_first_value
   from crm_v2.v_enrollment_health order by enrollment_id;
 \echo '== placements (closer cap, accrued fee, guarantee)'
 select placement_id, hire_role, candidate_name, closer_plan, earnings_reported, chain_earnings_toward_cap, earnings_left_to_cap, accrued_fee, max_fee, flat_fee,
-       completed_at, days_to_complete, ended_at, guarantee_ends_at, left_under_guarantee, was_replaced, role_fee_price_pending
+       completed_at, days_to_complete, ended_at, has_guarantee, guarantee_ends_at, guarantee_active, left_under_guarantee, was_replaced
   from crm_v2.v_placements order by placement_id;
 select closer_earning_id, placement_id, earned_at, amount, counted_amount, cumulative_counted, accrued_fee from crm_v2.closer_earnings order by 1;
 \echo '== leads sourced from training (new business, not expansion)'
@@ -392,7 +384,7 @@ select contract_id, deal_type, signing_value, usage_fees_after_signing, total_bi
   from crm_v2.v_contract_financials order by contract_id;
 \echo '== bowtie left'
 select * from crm_v2.v_bowtie_left_monthly order by month;
-\echo '== bowtie right'
+\echo '== bowtie right (CR7 = DFY recruitment only)'
 select * from crm_v2.v_bowtie_right_monthly order by cohort_month;
 \echo '== follow-up effectiveness'
 select deal_id, followup_touches, days_to_first_follow_up, first_followup_on_time, is_won from crm_v2.v_followup_deals order by deal_id;
