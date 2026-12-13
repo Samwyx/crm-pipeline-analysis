@@ -40,10 +40,13 @@ Decisions 1 to 6 (2026-11-29) were made on the first version of the model. On 20
 | 32 | 2026-12-03 | Guarantee scope | The replacement guarantee is for DFY placements only. Free and DIY have none |
 | 33 | 2026-12-03 | Sales manager fee | $5,000 upfront per sales manager hired, like a CSM |
 | 34 | 2026-12-12 | Closer plans confirmed | 3% capped at $300k earned, plus 9% capped at $100k earned. No 6% anywhere in the model |
-| 35 | 2026-12-12 | $497 program term | 90-day program. From day 91 the customer keeps paying $97/month, automatically unless canceled (assumption, to confirm). Canceling at that point = churn |
+| 35 | 2026-12-12 | $497 program term | 90-day program. From day 91 the customer keeps paying $97/month, automatically unless canceled (confirmed 2026-12-12, decision 39). Canceling at that point = churn |
 | 36 | 2026-12-12 | $5k program term | 1-year program. After the year the customer may continue at $97/month if they want (opt-in). Not opting in = completed, measured as a renewal rate, not churn |
-| 37 | 2026-12-12 | $97 months | Recurring kept revenue, not expansion. Not in CR9 or NRR; reported on their own |
-| 38 | 2026-12-12 | Ops months | Unchanged: still counted as usage expansion in CR9 and NRR, waiting on Samuel |
+| 37 | 2026-12-12 | $97 months | Recurring kept revenue, not expansion. GRR and NRR part settled by decision 40 |
+| 38 | 2026-12-12 | Ops months | Superseded by decision 40 |
+| 39 | 2026-12-12 | $497 continuation default | Confirmed: the $97/month starts automatically on day 91 unless the customer cancels |
+| 40 | 2026-12-12 | Retained recurring revenue | $97 continuation months and Ops months 2+ are retained recurring revenue: in the GRR and NRR base as kept revenue, never expansion |
+| 41 | 2026-12-12 | Dummy data | Everything in the repo and the database is dummy data: fake people, fake companies, example.com emails |
 
 ## 1. Won = contract signed and first payment cleared
 
@@ -225,7 +228,7 @@ Lifecycle `opportunity` and `v_deal_funnel.is_opportunity` start at the first cl
 **In the model.**
 - `offers` no longer has a single price. Prices live in `offer_fee_rules` (types `signing_flat`, `per_job_post`, `per_hire_flat`, `per_hire_percent`, `monthly_recurring`).
 - Every amount owed is a `contract_fees` row tied to a rule. A trigger checks that the amount matches the price list and the right link exists (job post, placement or billing month). Discounts need a reason.
-- Committed revenue (signing value) = fees incurred at signing. Fees after signing (more hires, more job posts, more Ops months) are usage expansion.
+- Committed revenue (signing value) = fees incurred at signing. Fees after signing (more hires, more job posts) are usage expansion. Monthly fees after signing (Ops months 2+, $97 continuation) are retained recurring revenue (decision 40).
 - Won still needs the first payment cleared, except when the signing value is $0 (free job post), because there is nothing to pay. The contract still needs its signing fee row.
 - New tables `job_posts` and `placements` for recruitment delivery.
 
@@ -244,7 +247,7 @@ Samuel said: "a closer which we charge 9% capped at $100k or 6% capped at $300k"
 - **CR7 window** (superseded by 26): onboarding success = first value within 30 days of close (default from the proposal). It may be too short for recruitment, where the first placement can take longer. `reached_first_value_rate` (no window) is shown next to it.
 - **Ops systems first value** (confirmed by 25): not defined by Samuel at the time. Assumed `enrollments.systems_live_at` (systems handed over and live).
 - **$497 to $5k** (corrected by 24): counted as an upsell too. Samuel then said only $497 to $5k is an upsell; $5k to $497 was wrong.
-- **Ops months after the first**: counted as usage expansion in NRR, like extra hires. An MRR-style retention view for Ops could be added later.
+- **Ops months after the first** (superseded by decision 40): counted as usage expansion in NRR, like extra hires. An MRR-style retention view for Ops could be added later.
 
 ## 23. Closer fee: two plans on accrued earnings (2026-12-02)
 
@@ -335,7 +338,7 @@ Samuel confirmed: 3% capped at $300k (plus 9% capped at $100k), both on the plac
 
 Samuel: the $497 training is a 90-day program; after day 90 the customer keeps paying $97 per month.
 
-**Assumption to confirm:** the $97/month starts automatically on day 91 unless the customer cancels. Canceling at that point counts as churn.
+**Confirmed (decision 39):** the $97/month starts automatically on day 91 unless the customer cancels. Canceling at that point counts as churn.
 
 **In the model.**
 - `offers.program_days` = 90 and `offers.continuation_mode` = `automatic` for the $497 offer.
@@ -360,8 +363,30 @@ Samuel: the $5k training is a 1-year program. After the year, customers can cont
 - `v_contract_financials`: new column `continuation_fees`; `usage_fees_after_signing` no longer includes them; total billed, due to date, collection rate, outstanding balance and written off include them.
 - `v_customer_value` has a `continuation_fees` column; `v_bowtie_right_monthly` has `continuation_revenue`. Continuation is not in CR9 expansion or in NRR.
 - New views: `v_training_retention` (training enrollment: term end, active at term end, converted to continuation, churned during the program, churned at term end, declined continuation, continuation months and continuation churn) and `v_training_retention_monthly` (month x training offer: term-end cohort with continuation rate and $497 term-end churn rate; continuation book with customers at the start of the month, billed, continuation churn rate and continuation MRR).
-- Open: whether kept continuation revenue should also be added to GRR and NRR as retained revenue. Left out until the Ops months question (decision 38) is settled, since both are the same kind of choice.
+- Settled by decision 40: kept continuation revenue is part of the GRR and NRR base.
 
 ## 38. Ops months unchanged (2026-12-12)
 
-How DFY Ops months count in NRR is still being discussed with Samuel. Nothing changed: Ops months after signing stay in usage expansion (CR9 and NRR).
+**Superseded by decision 40.** Until then, Ops months after signing were counted as usage expansion (CR9 and NRR).
+
+## 39. $497 continuation is automatic by default (2026-12-12)
+
+Samuel confirmed the assumption in decision 35: the $97/month starts automatically on day 91 unless the customer cancels. No model change; `continuation_mode` stays `automatic` for the $497 offer.
+
+## 40. $97 months and Ops months 2+ are retained recurring revenue (2026-12-12)
+
+Samuel: the $97 continuation months and the DFY Ops months after the first are retained recurring revenue. They count in GRR and NRR as kept revenue, not as expansion. Supersedes decision 38 and settles the open point of decision 37.
+
+**In the model.**
+- `v_contract_financials`: `usage_fees_after_signing` = later hires and job posts only. New column `recurring_fees_after_signing` = monthly fees after signing (Ops months 2+ and $97 months). `continuation_fees` stays as the training part of it.
+- `v_customer_value`: new column `recurring_fees`.
+- `v_bowtie_right_monthly`: retained base = committed revenue + retained recurring revenue (on the original contract and on its expansion contracts). New columns `retained_recurring_revenue` and `retained_base`.
+  - GRR (CR8) = (retained base - original contract losses) / retained base
+  - CR9 expansion = (hire and job post fees after signing + upsell and cross-sell contracts at signing, net of their losses) / (started revenue + retained recurring revenue)
+  - NRR = (retained base - original losses + net expansion) / retained base
+- An Ops cross-sell still counts as expansion for its first month (the signing value of the new contract). Its months 2+ are retained recurring revenue.
+
+## 41. Dummy data everywhere (2026-12-12)
+
+Rule from Samuel: everything in the repo and in the database is dummy data. Fake people, fake companies, example.com emails, no real customers, reps or names. The tests and the generator (`data/generate.py`) follow it. The generated data is loaded into the Supabase project crm-analytics-v2, schema `crm_v2`.
+

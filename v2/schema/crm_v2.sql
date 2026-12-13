@@ -679,7 +679,7 @@ create index on crm_v2.contract_fees (contract_id, incurred_at);
 create unique index one_flat_fee_per_placement on crm_v2.contract_fees (placement_id)
   where placement_id is not null and closer_earning_id is null;
 comment on table crm_v2.contract_fees is
-  'What the customer owes. Grain: one fee (signing fee, job post, hire, or billing month). Fees incurred at signing = committed revenue; fees incurred later = usage expansion (more hires, more job posts, more months).';
+  'What the customer owes. Grain: one fee (signing fee, job post, hire, or billing month). Fees incurred at signing = committed revenue. Later hires and job posts = usage expansion. Later monthly fees (Ops months 2+, training $97 continuation) = retained recurring revenue, not expansion (decision 2026-12-12).';
 
 -- How the signing value is paid. Restructuring creates a new version.
 create table crm_v2.payment_plans (
@@ -2245,7 +2245,9 @@ with fees as (
          coalesce(sum(f.discount_amount) filter (where f.incurred_at <= k.signed_at), 0) as signing_discount,
          coalesce(sum(f.amount)          filter (where f.incurred_at <= k.signed_at), 0) as signing_value,
          coalesce(sum(f.amount)          filter (where f.incurred_at >  k.signed_at and f.incurred_at <= now()
-                                                   and r.starts_after_days is null), 0) as usage_fees,
+                                                   and r.fee_type <> 'monthly_recurring'), 0) as usage_fees,
+         coalesce(sum(f.amount)          filter (where f.incurred_at >  k.signed_at and f.incurred_at <= now()
+                                                   and r.fee_type = 'monthly_recurring'), 0) as recurring_fees,
          coalesce(sum(f.amount)          filter (where f.incurred_at >  k.signed_at and f.incurred_at <= now()
                                                    and r.starts_after_days is not null), 0) as continuation_fees,
          count(*)                         filter (where f.incurred_at <= k.signed_at)    as signing_fee_rows
@@ -2294,8 +2296,9 @@ select k.contract_id,
        coalesce(fe.signing_discount, 0)                                      as signing_discount,
        coalesce(fe.signing_value, 0)                                         as signing_value,
        coalesce(fe.usage_fees, 0)                                            as usage_fees_after_signing,
+       coalesce(fe.recurring_fees, 0)                                        as recurring_fees_after_signing,
        coalesce(fe.continuation_fees, 0)                                     as continuation_fees,
-       coalesce(fe.signing_value, 0) + coalesce(fe.usage_fees, 0) + coalesce(fe.continuation_fees, 0) as total_billed,
+       coalesce(fe.signing_value, 0) + coalesce(fe.usage_fees, 0) + coalesce(fe.recurring_fees, 0) as total_billed,
        coalesce(fe.signing_fee_rows, 0)                                      as signing_fee_rows,
        coalesce(c.gross_collected, 0)                                        as gross_collected,
        coalesce(c.refunded, 0)                                               as refunded,
@@ -2306,15 +2309,15 @@ select k.contract_id,
        coalesce(c.failed_charges, 0)                                         as failed_charges,
        c.first_payment_at,
        coalesce(op.amount, 0) + coalesce(s.current_plan_due_to_date, 0)
-         + coalesce(fe.usage_fees, 0) + coalesce(fe.continuation_fees, 0)   as due_to_date,
+         + coalesce(fe.usage_fees, 0) + coalesce(fe.recurring_fees, 0)   as due_to_date,
        round(coalesce(c.gross_collected, 0)
-             / nullif(coalesce(op.amount, 0) + coalesce(s.current_plan_due_to_date, 0) + coalesce(fe.usage_fees, 0) + coalesce(fe.continuation_fees, 0), 0), 4) as collection_rate,
+             / nullif(coalesce(op.amount, 0) + coalesce(s.current_plan_due_to_date, 0) + coalesce(fe.usage_fees, 0) + coalesce(fe.recurring_fees, 0), 0), 4) as collection_rate,
        round(coalesce(c.refunded, 0) / nullif(c.gross_collected, 0), 4)      as refund_rate,
        case when k.status = 'active'
-            then greatest(coalesce(fe.signing_value, 0) + coalesce(fe.usage_fees, 0) + coalesce(fe.continuation_fees, 0) - coalesce(c.gross_collected, 0), 0)
+            then greatest(coalesce(fe.signing_value, 0) + coalesce(fe.usage_fees, 0) + coalesce(fe.recurring_fees, 0) - coalesce(c.gross_collected, 0), 0)
             else 0 end                                                       as outstanding_balance,
        case when k.status = 'defaulted'
-            then greatest(coalesce(fe.signing_value, 0) + coalesce(fe.usage_fees, 0) + coalesce(fe.continuation_fees, 0) - coalesce(c.gross_collected, 0), 0)
+            then greatest(coalesce(fe.signing_value, 0) + coalesce(fe.usage_fees, 0) + coalesce(fe.recurring_fees, 0) - coalesce(c.gross_collected, 0), 0)
             else 0 end                                                       as written_off,
        coalesce(fe.signing_value, 0) - coalesce(op.amount, 0) - coalesce(s.current_plan_scheduled, 0) as schedule_gap
   from crm_v2.contracts k
@@ -2325,7 +2328,7 @@ select k.contract_id,
   left join sched s             on s.contract_id  = k.contract_id
   left join paid_on_old_plans op on op.contract_id = k.contract_id;
 comment on view crm_v2.v_contract_financials is
-  'Grain: contract. signing_value = committed revenue (fees incurred at signing, after discounts). usage_fees_after_signing = later hires, job posts and Ops billing months (usage expansion). continuation_fees = training $97/month continuation (recurring kept revenue, not expansion; decision 2026-12-12). net_cash = charges - refunds - chargebacks + reversals. schedule_gap should be 0 (the payment plan covers the signing value).';
+  'Grain: contract. signing_value = committed revenue (fees incurred at signing, after discounts). usage_fees_after_signing = later hires and job posts (usage expansion). recurring_fees_after_signing = monthly fees after signing: Ops months 2+ and the training $97/month continuation (retained recurring revenue, not expansion; decision 2026-12-12). continuation_fees = the training part of it. net_cash = charges - refunds - chargebacks + reversals. schedule_gap should be 0 (the payment plan covers the signing value).';
 
 -- 12i. Contract family tree: every contract mapped to the new_business contract it grew from.
 create view crm_v2.v_contract_roots as
@@ -2652,6 +2655,7 @@ select f.contact_id,
        count(*) filter (where f.deal_type <> 'new_business')            as expansion_contracts,
        sum(f.signing_value)                                             as committed_revenue,
        sum(f.usage_fees_after_signing)                                  as usage_fees,
+       sum(f.recurring_fees_after_signing)                              as recurring_fees,
        sum(f.continuation_fees)                                         as continuation_fees,
        sum(f.total_billed)                                              as total_billed,
        sum(f.net_cash_collected)                                        as net_cash_ltv,
@@ -2730,24 +2734,29 @@ comment on view crm_v2.v_bowtie_left_monthly is
 -- 12n. Bowtie right side by win cohort (new_business wins in the month).
 --   CR7 onboarding success = DFY recruitment wins with the onboarding call held
 --       within 5 days of the win / DFY recruitment wins (decision 2026-12-03)
---   CR8 GRR  = (committed - refunds - net chargebacks - written-off defaults on the original contract) / committed
---   CR9 expansion = (usage fees after signing + won upsell and cross-sell contracts, net of their losses) / started revenue
---   NRR = (committed - original losses + net expansion) / committed
+--   Retained base (decision 2026-12-12) = committed revenue + retained recurring revenue
+--       (Ops months 2+ and training $97/month continuation, on the original and expansion contracts)
+--   CR8 GRR  = (retained base - refunds - net chargebacks - written-off defaults on the original contract) / retained base
+--   CR9 expansion = (hire and job post usage fees + won upsell and cross-sell contracts at signing, net of their losses)
+--       / (started revenue + retained recurring revenue)
+--   NRR = (retained base - original losses + net expansion) / retained base
 --   No time window on expansion (decision 2026-12-01): cumulative to date.
 create view crm_v2.v_bowtie_right_monthly as
 with root as (
   select eh.contract_id, eh.won_month, eh.won_at, eh.has_onboarding, eh.onboarding_within_5d, eh.first_value_at,
          eh.days_to_first_value, eh.churned_before_first_value, f.signing_value,
          f.refunded + f.charged_back - f.chargeback_reversed + f.written_off as root_losses,
-         f.usage_fees_after_signing as root_usage, f.continuation_fees as root_continuation, f.net_cash_collected as root_cash
+         f.usage_fees_after_signing as root_usage, f.recurring_fees_after_signing as root_recurring,
+         f.continuation_fees as root_continuation, f.net_cash_collected as root_cash
     from crm_v2.v_enrollment_health eh
     join crm_v2.v_contract_financials f on f.contract_id = eh.contract_id
    where eh.deal_type = 'new_business'
 ), exp as (
   select r.root_contract_id,
          sum(f.signing_value + f.usage_fees_after_signing
-             - (f.refunded + f.charged_back - f.chargeback_reversed + f.written_off)) as expansion_net,
+             - (f.refunded + f.charged_back - f.chargeback_reversed + f.written_off)) as expansion_net,   -- months 2+ are retained, not expansion
          sum(f.net_cash_collected)                                                     as expansion_cash,
+         sum(f.recurring_fees_after_signing)                                           as expansion_recurring,
          sum(f.continuation_fees)                                                      as expansion_continuation,
          min(eh.won_at)                                                                as first_expansion_won_at
     from crm_v2.v_contract_roots r
@@ -2766,14 +2775,19 @@ select root.won_month                                                         as
        round(count(*) filter (where root.first_value_at is not null)::numeric / count(*), 4) as reached_first_value_rate,
        round((percentile_cont(0.5) within group (order by root.days_to_first_value))::numeric, 2) as dt7_median_days_to_first_value,
        sum(root.signing_value) - coalesce(sum(root.signing_value) filter (where root.churned_before_first_value), 0) as vm8_started_revenue,
+       sum(root.root_recurring) + coalesce(sum(e.expansion_recurring), 0)     as retained_recurring_revenue,
+       sum(root.signing_value) + sum(root.root_recurring) + coalesce(sum(e.expansion_recurring), 0) as retained_base,
        sum(root.root_losses)                                                  as original_contract_losses,
-       round(greatest(sum(root.signing_value) - sum(root.root_losses), 0) / nullif(sum(root.signing_value), 0), 4) as cr8_grr,
+       round(greatest(sum(root.signing_value) + sum(root.root_recurring) + coalesce(sum(e.expansion_recurring), 0) - sum(root.root_losses), 0)
+             / nullif(sum(root.signing_value) + sum(root.root_recurring) + coalesce(sum(e.expansion_recurring), 0), 0), 4) as cr8_grr,
        sum(root.root_usage) + coalesce(sum(e.expansion_net), 0)               as expansion_revenue,
        count(*) filter (where e.root_contract_id is not null or root.root_usage > 0) as customers_expanded,
        round((sum(root.root_usage) + coalesce(sum(e.expansion_net), 0))
-             / nullif(sum(root.signing_value) - coalesce(sum(root.signing_value) filter (where root.churned_before_first_value), 0), 0), 4) as cr9_expansion,
-       round((sum(root.signing_value) - sum(root.root_losses) + sum(root.root_usage) + coalesce(sum(e.expansion_net), 0))
-             / nullif(sum(root.signing_value), 0), 4)                         as nrr,
+             / nullif(sum(root.signing_value) - coalesce(sum(root.signing_value) filter (where root.churned_before_first_value), 0)
+                      + sum(root.root_recurring) + coalesce(sum(e.expansion_recurring), 0), 0), 4) as cr9_expansion,
+       round((sum(root.signing_value) + sum(root.root_recurring) + coalesce(sum(e.expansion_recurring), 0)
+              - sum(root.root_losses) + sum(root.root_usage) + coalesce(sum(e.expansion_net), 0))
+             / nullif(sum(root.signing_value) + sum(root.root_recurring) + coalesce(sum(e.expansion_recurring), 0), 0), 4) as nrr,
        sum(root.root_continuation) + coalesce(sum(e.expansion_continuation), 0) as continuation_revenue,
        sum(root.root_cash) + coalesce(sum(e.expansion_cash), 0)               as vm9_net_cash_collected,
        round((sum(root.root_cash) + coalesce(sum(e.expansion_cash), 0)) / count(*), 2) as vm10_ltv_per_customer,
@@ -2782,7 +2796,7 @@ select root.won_month                                                         as
   left join exp e on e.root_contract_id = root.contract_id
  group by root.won_month;
 comment on view crm_v2.v_bowtie_right_monthly is
-  'Grain: win cohort month (new_business). Right side of the bowtie: CR7 onboarding success (DFY recruitment only: onboarding call within 5 days of the win / DFY recruitment customers; NULL in months with none), first value and time to first value, CR8 GRR, CR9 expansion, NRR, net cash and LTV. Expansion has no time window and includes usage fees (extra hires, job posts, Ops months) plus upsell and cross-sell contracts. Training $97/month continuation is NOT expansion: it is reported as continuation_revenue (recurring kept revenue) and is not in CR9 or NRR (decision 2026-12-12).';
+  'Grain: win cohort month (new_business). Right side of the bowtie: CR7 onboarding success (DFY recruitment only: onboarding call within 5 days of the win / DFY recruitment customers; NULL in months with none), first value and time to first value, CR8 GRR, CR9 expansion, NRR, net cash and LTV. Expansion has no time window and includes usage fees (extra hires, job posts) plus upsell and cross-sell contracts at signing. Ops months 2+ and the training $97/month continuation are retained recurring revenue (decision 2026-12-12): part of the retained base in GRR and NRR, never expansion.';
 
 -- 12o. Follow-up effectiveness, deal grain.
 --   Eligible = deals that entered "awaiting decision" (opportunity not decided

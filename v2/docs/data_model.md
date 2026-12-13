@@ -270,9 +270,10 @@ All monthly buckets use `biz_month()` (America/New_York). Medians, not means, fo
 | CR5 Win rate | wins / opportunities |
 | CR6 Commit | committed revenue / wins (average signing value) |
 | CR7 Onboarding success | DFY recruitment customers whose onboarding call was held within 5 days of the win / DFY recruitment customers (win cohort). Other offers have no onboarding |
-| CR8 Gross revenue retention | (committed - refunds - net chargebacks - written-off defaults on the original contract) / committed |
-| CR9 Expansion | (usage fees after signing + won upsell and cross-sell value, net of their losses) / started revenue |
-| NRR | (committed - original losses + net expansion) / committed. No time window |
+| Retained base | committed revenue + retained recurring revenue (Ops months 2+ and $97 continuation months, original and expansion contracts) |
+| CR8 Gross revenue retention | (retained base - refunds - net chargebacks - written-off defaults on the original contract) / retained base |
+| CR9 Expansion | (hire and job post fees after signing + won upsell and cross-sell value at signing, net of their losses) / (started revenue + retained recurring revenue) |
+| NRR | (retained base - original losses + net expansion) / retained base. No time window |
 | SAL acceptance and SLA | MQLs worked by a human / MQLs; worked within 5 minutes; within 1 hour |
 
 ### Bowtie: time (dt, medians)
@@ -329,8 +330,9 @@ Caveat: this is correlation. Reps follow up more on deals that already look like
 | Metric | Formula |
 |---|---|
 | Signing value (committed) | fees incurred at signing, after discounts |
-| Usage fees | fees incurred after signing (hires, extra job posts, Ops months); usage expansion |
-| Continuation fees | training $97/month after the program term; recurring kept revenue, not expansion (not in CR9 or NRR) |
+| Usage fees | fees incurred after signing for hires and extra job posts; usage expansion |
+| Retained recurring revenue | monthly fees after signing: Ops months 2+ and training $97/month (decision 40); in the GRR and NRR base, not expansion |
+| Continuation fees | training $97/month after the program term; the training part of retained recurring revenue |
 | Net cash collected | charges - refunds - chargebacks + reversals |
 | Collection rate | gross collected / due to date (installments due + fees incurred) |
 | Refund rate | refunded / gross collected |
