@@ -23,10 +23,15 @@
 --   Fred  (B2B)  organic search booking + intel 3 skips the setter > free job post ($0, won without payment)
 --                > hires a setter through it (no hire fee, no guarantee, no onboarding call)
 --   Gina         awaiting decision after the closer call > follow-up on time > lost on price
---   Hugo         open deal, closer call next week (pipeline forecast)
+--   Hugo         open deal, closer call booked for January 2027 (pipeline forecast)
 --   Owen  (B2B)  Luis's boss: Luis refers him, his company buys DFY Ops systems.
 --                NEW BUSINESS (own lead, different buyer), sourced from Luis's
 --                training contract, not a cross-sell
+--   Tia   ($497) 90-day program, $97/month starts automatically on day 91, 3 months
+--                billed, cancels in November (continuation churn)
+--   Paul  ($497) cancels on day 90 (churn at term end, no $97 month)
+--   Vera  ($5k)  1-year program, opts in to $97/month after the year (renewal)
+--   Walt  ($5k)  1-year program, does not opt in: completed, not churn
 
 \set ON_ERROR_STOP on
 set timezone = 'America/New_York';
@@ -35,13 +40,13 @@ begin;
 -- People and config -------------------------------------------------------
 insert into crm_v2.teams (name) values ('Nomadic Closer');
 insert into crm_v2.reps (full_name, email, hired_at) values
-  ('Sofia Setter', 'sofia@nc.test', '2026-01-01'),
-  ('Carlos Closer', 'carlos@nc.test', '2026-01-01'),
-  ('Ana Success', 'ana@nc.test', '2026-01-01'),
-  ('Mia Manager', 'mia@nc.test', '2026-01-01');
+  ('Sofia Setter', 'sofia@nc.test', '2025-01-01'),
+  ('Carlos Closer', 'carlos@nc.test', '2025-01-01'),
+  ('Ana Success', 'ana@nc.test', '2025-01-01'),
+  ('Mia Manager', 'mia@nc.test', '2025-01-01');
 insert into crm_v2.rep_role_assignments (rep_id, team_id, role, valid_from) values
-  (1, 1, 'setter', '2026-01-01'), (2, 1, 'closer', '2026-01-01'),
-  (3, 1, 'customer_success', '2026-01-01'), (4, 1, 'manager', '2026-01-01');
+  (1, 1, 'setter', '2025-01-01'), (2, 1, 'closer', '2025-01-01'),
+  (3, 1, 'customer_success', '2025-01-01'), (4, 1, 'manager', '2025-01-01');
 insert into crm_v2.campaigns (channel_code, platform, platform_campaign_id, name, utm_campaign, business_line, started_on) values
   ('paid_social', 'meta', 'm1', 'Training Q4', 'trn_q4', 'training', '2026-10-01');
 insert into crm_v2.ad_spend_daily (campaign_id, spend_date, spend_amount, impressions, clicks) values
@@ -314,7 +319,7 @@ insert into crm_v2.deals (contact_id, lead_id, deal_type, offer_id, created_at)
 select 8, 7, 'new_business', offer_id, '2026-11-29 10:35' from crm_v2.offers where offer_code = 'trn_sales_training_5k';                   -- deal 7
 insert into crm_v2.owner_assignments (deal_id, rep_id, assigned_at) values (7, 2, '2026-11-29 10:35');
 insert into crm_v2.appointments (appointment_type, deal_id, host_rep_id, booking_method, booked_by_rep_id, booked_at, scheduled_start, scheduled_end) values
-  ('closer_call', 7, 2, 'rep_booked', 1, '2026-11-29 10:35', '2026-12-03 17:00', '2026-12-03 18:00');
+  ('closer_call', 7, 2, 'rep_booked', 1, '2026-11-29 10:35', '2027-01-05 17:00', '2027-01-05 18:00');
 
 -- Owen: Luis's boss at Bright Sales. Luis (a training student) refers him and his
 -- company buys DFY Ops systems. Decision 2026-12-02: that is NEW BUSINESS, with its
@@ -348,6 +353,93 @@ insert into crm_v2.deal_history (deal_id, changed_at, from_stage, to_stage, from
   (8, '2026-11-21 15:10', 'contract_signed', 'contract_signed', 'open', 'won', 2);
 update crm_v2.enrollments set systems_live_at = '2026-11-30 12:00' where contract_id = 6;
 
+-- Training term and continuation stories (decision 2026-12-12) --------------
+-- Helper for short training wins: organic search booking + intel 3 skips the
+-- setter, closer call held and won, paid in full. Returns the contract id.
+create function pg_temp.quick_training_win(p_name text, p_offer_code text, p_won_at timestamptz)
+returns bigint language plpgsql as $f$
+declare
+  v_c bigint; v_t bigint; v_l bigint; v_d bigint; v_k bigint; v_pp bigint; v_i bigint; v_amt numeric;
+  v_t0 timestamptz := p_won_at - interval '2 days';
+begin
+  insert into crm_v2.contacts (full_name, email, created_at) values (p_name, lower(p_name) || '@x.test', v_t0) returning contact_id into v_c;
+  insert into crm_v2.touchpoints (contact_id, touched_at, touch_type, channel_code, utm_source)
+  values (v_c, v_t0, 'calendar_booking', 'organic_search', 'google') returning touchpoint_id into v_t;
+  insert into crm_v2.leads (contact_id, business_line, source_touchpoint_id, created_at, intel_score, intel_scored_at)
+  values (v_c, 'training', v_t, v_t0, 3, v_t0 + interval '1 minute') returning lead_id into v_l;
+  insert into crm_v2.lead_history (lead_id, changed_at, from_stage, to_stage, from_status, to_status)
+  values (v_l, v_t0 + interval '5 minutes', 'new', 'new', 'open', 'qualified');
+  insert into crm_v2.deals (contact_id, lead_id, deal_type, offer_id, created_at)
+  select v_c, v_l, 'new_business', offer_id, v_t0 + interval '5 minutes' from crm_v2.offers where offer_code = p_offer_code
+  returning deal_id into v_d;
+  insert into crm_v2.owner_assignments (deal_id, rep_id, assigned_at) values (v_d, 2, v_t0 + interval '5 minutes');
+  insert into crm_v2.appointments (appointment_type, deal_id, host_rep_id, booking_method, booked_at, scheduled_start, scheduled_end,
+                                   status, actual_start, ended_at, outcome)
+  values ('closer_call', v_d, 2, 'self_scheduled', v_t0 + interval '5 minutes', p_won_at - interval '1 hour', p_won_at - interval '10 minutes',
+          'showed', p_won_at - interval '1 hour', p_won_at - interval '10 minutes', 'won');
+  insert into crm_v2.deal_history (deal_id, changed_at, from_stage, to_stage, from_status, to_status, changed_by_rep_id)
+  values (v_d, p_won_at - interval '10 minutes', 'closer_booked', 'closer_held', 'open', 'open', 2);
+  insert into crm_v2.contracts (deal_id, offer_id, closer_rep_id, signed_at)
+  select v_d, offer_id, 2, p_won_at - interval '5 minutes' from crm_v2.deals where deal_id = v_d returning contract_id into v_k;
+  insert into crm_v2.contract_fees (contract_id, fee_rule_id, incurred_at, list_amount)
+  select v_k, r.fee_rule_id, p_won_at - interval '5 minutes', r.amount
+    from crm_v2.offer_fee_rules r join crm_v2.offers o on o.offer_id = r.offer_id
+   where o.offer_code = p_offer_code and r.fee_type = 'signing_flat'
+  returning list_amount into v_amt;
+  insert into crm_v2.payment_plans (contract_id, version, plan_type, frequency, effective_from)
+  values (v_k, 1, 'paid_in_full', 'one_time', p_won_at - interval '5 minutes') returning payment_plan_id into v_pp;
+  insert into crm_v2.installments (payment_plan_id, seq, due_date, amount_due)
+  values (v_pp, 1, (p_won_at at time zone 'America/New_York')::date, v_amt) returning installment_id into v_i;
+  insert into crm_v2.payments (contract_id, installment_id, txn_type, status, amount, attempted_at, resolved_at, processor_txn_id)
+  values (v_k, v_i, 'charge', 'succeeded', v_amt, p_won_at - interval '4 minutes', p_won_at - interval '3 minutes', 'ch_' || lower(p_name));
+  insert into crm_v2.deal_history (deal_id, changed_at, from_stage, to_stage, from_status, to_status, changed_by_rep_id)
+  values (v_d, p_won_at - interval '5 minutes', 'closer_held', 'contract_signed', 'open', 'open', 2),
+         (v_d, p_won_at, 'contract_signed', 'contract_signed', 'open', 'won', 2);
+  update crm_v2.enrollments set community_joined_at = p_won_at + interval '1 hour' where contract_id = v_k;
+  return v_k;
+end $f$;
+
+-- Bills one $97 continuation month (fee + cleared payment) on a training contract.
+create function pg_temp.bill_continuation(p_contract bigint, p_at timestamptz)
+returns void language plpgsql as $f$
+declare v_f bigint;
+begin
+  insert into crm_v2.contract_fees (contract_id, fee_rule_id, incurred_at, billing_month, list_amount)
+  select p_contract, r.fee_rule_id, p_at, date_trunc('month', p_at at time zone 'America/New_York')::date, 97
+    from crm_v2.offer_fee_rules r join crm_v2.contracts k on k.offer_id = r.offer_id
+   where k.contract_id = p_contract and r.starts_after_days is not null
+  returning contract_fee_id into v_f;
+  insert into crm_v2.payments (contract_id, contract_fee_id, txn_type, status, amount, attempted_at, resolved_at, processor_txn_id)
+  values (p_contract, v_f, 'charge', 'succeeded', 97, p_at, p_at + interval '1 minute', 'ch_cont_' || v_f);
+end $f$;
+
+-- Tia ($497): 90 days from 2026-06-01, continuation starts automatically on day 91
+-- (Aug 30, Sep 29, Oct 29), then she cancels in November: continuation churn.
+select pg_temp.quick_training_win('Tia', 'trn_training_program_497', '2026-06-01 12:00');
+select pg_temp.bill_continuation(k.contract_id, e.program_ends_at + (n || ' days')::interval)
+  from crm_v2.contracts k join crm_v2.contacts c on true join crm_v2.deals d on d.deal_id = k.deal_id and d.contact_id = c.contact_id
+  join crm_v2.enrollments e on e.contract_id = k.contract_id, unnest(array[0, 30, 60]) n
+ where c.full_name = 'Tia' order by n;
+update crm_v2.enrollments e set status = 'churned', status_changed_at = '2026-11-20 10:00', status_reason_code = 'ec_canceled_continuation'
+  from crm_v2.deals d join crm_v2.contacts c on c.contact_id = d.contact_id join crm_v2.contracts k on k.deal_id = d.deal_id
+ where e.contract_id = k.contract_id and c.full_name = 'Tia';
+-- Paul ($497): cancels on day 90, before the first $97 month: churn at term end.
+select pg_temp.quick_training_win('Paul', 'trn_training_program_497', '2026-07-01 12:00');
+update crm_v2.enrollments e set status = 'churned', status_changed_at = e.program_ends_at, status_reason_code = 'ec_canceled_continuation'
+  from crm_v2.deals d join crm_v2.contacts c on c.contact_id = d.contact_id join crm_v2.contracts k on k.deal_id = d.deal_id
+ where e.contract_id = k.contract_id and c.full_name = 'Paul';
+-- Vera ($5k): 1-year program from 2025-11-03, opts in to $97/month (Nov and Dec 2026).
+select pg_temp.quick_training_win('Vera', 'trn_sales_training_5k', '2025-11-03 12:00');
+select pg_temp.bill_continuation(k.contract_id, e.program_ends_at + (n || ' days')::interval)
+  from crm_v2.contracts k join crm_v2.deals d on d.deal_id = k.deal_id join crm_v2.contacts c on c.contact_id = d.contact_id
+  join crm_v2.enrollments e on e.contract_id = k.contract_id, unnest(array[0, 30]) n
+ where c.full_name = 'Vera' order by n;
+-- Walt ($5k): 1-year program from 2025-10-15, does not opt in: completed, NOT churn.
+select pg_temp.quick_training_win('Walt', 'trn_sales_training_5k', '2025-10-15 12:00');
+update crm_v2.enrollments e set status = 'completed', completed_at = e.program_ends_at
+  from crm_v2.deals d join crm_v2.contacts c on c.contact_id = d.contact_id join crm_v2.contracts k on k.deal_id = d.deal_id
+ where e.contract_id = k.contract_id and c.full_name = 'Walt';
+
 -- Rep pay -----------------------------------------------------------------
 insert into crm_v2.rep_compensation (rep_id, comp_type, amount, period_start, period_end, contract_id, earned_at) values
   (1, 'base_pay',   3000, '2026-10-01', '2026-11-01', null, '2026-10-31'),
@@ -379,8 +471,13 @@ select placement_id, hire_role, candidate_name, closer_plan, earnings_reported, 
 select closer_earning_id, placement_id, earned_at, amount, counted_amount, cumulative_counted, accrued_fee from crm_v2.closer_earnings order by 1;
 \echo '== leads sourced from training (new business, not expansion)'
 select lead_id, contact_id, business_line, sourced_from_contract_id, sourced_from_training from crm_v2.v_lead_funnel where sourced_from_training;
+\echo '== training retention (term end, $97 continuation)'
+select enrollment_id, offer_code, continuation_mode, started_at::date, program_ends_at::date, status, active_at_term_end, churned_during_program,
+       converted_to_continuation, churned_at_term_end, declined_continuation, continuation_months, continuation_billed, continuation_churned_at::date
+  from crm_v2.v_training_retention order by enrollment_id;
+select * from crm_v2.v_training_retention_monthly order by offer_code, month;
 \echo '== contract financials'
-select contract_id, deal_type, signing_value, usage_fees_after_signing, total_billed, gross_collected, net_cash_collected, due_to_date, collection_rate, outstanding_balance, schedule_gap
+select contract_id, deal_type, signing_value, usage_fees_after_signing, continuation_fees, total_billed, gross_collected, net_cash_collected, due_to_date, collection_rate, outstanding_balance, schedule_gap
   from crm_v2.v_contract_financials order by contract_id;
 \echo '== bowtie left'
 select * from crm_v2.v_bowtie_left_monthly order by month;

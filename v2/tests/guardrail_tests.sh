@@ -9,7 +9,8 @@ P="psql -q -X"
 # Seeded ids: offers 1 free job post, 2 DIY, 3 DFY, 4 Ops systems, 5 training 5k, 6 training 497.
 # Fee rules: 1 free post, 2 DIY post, 3 DFY admin, 4 DFY setter, 5 DFY CSM,
 #            6 closer plan A (9% of earnings until $100k earned), 7 closer plan B (3% until $300k earned),
-#            8 Ops monthly, 9 training 5k, 10 training 497, 11 DFY sales manager ($5,000).
+#            8 Ops monthly, 9 training 5k, 10 training 497, 11 DFY sales manager ($5,000),
+#            12 $497 continuation ($97/month from day 91, automatic), 13 $5k continuation ($97/month after 365 days, opt-in).
 #
 # Shared setup:
 #   lead 1 (Luis): paid social form, intel 2 (MQL), qualified after a held setter call
@@ -74,6 +75,7 @@ insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,list_amount
 insert into crm_v2.payments(contract_id,txn_type,status,amount,attempted_at,resolved_at) values (1,'charge','succeeded',497,'2026-10-04 12:01','2026-10-04 12:02');
 $signed $won"
 t497_ok(){ fresh; out=$($P -c "$setup497 $2; rollback;" 2>&1 | grep -E 'ERROR' | head -1); if [ -z "$out" ]; then echo "[must pass: $1] OK"; else echo "[must pass: $1] FAIL: $out"; fi; }
+t497(){ fresh; out=$($P -c "$setup497 $2; rollback;" 2>&1 | grep -E 'ERROR' | head -1); if [ -n "$out" ]; then echo "[must fail: $1] $out"; else echo "[must fail: $1] FAIL: NO ERROR"; fi; }
 t(){ fresh; out=$($P -c "$setup $2; rollback;" 2>&1 | grep -E 'ERROR' | head -1); if [ -n "$out" ]; then echo "[must fail: $1] $out"; else echo "[must fail: $1] FAIL: NO ERROR"; fi; }
 t_ok(){ fresh; out=$($P -c "$setup $2; rollback;" 2>&1 | grep -E 'ERROR' | head -1); if [ -z "$out" ]; then echo "[must pass: $1] OK"; else echo "[must pass: $1] FAIL: $out"; fi; }
 chk(){ echo "do \$\$ begin if not ($1) then raise exception 'check failed: %', \$q\$$1\$q\$; end if; end \$\$;"; }
@@ -156,6 +158,22 @@ t_ok "sales manager hire = \$5,000 like CSM" "$won1 $rita_dfy insert into crm_v2
 t_ok "free post placement has no guarantee" "$freepost insert into crm_v2.placements(contract_id,job_post_id,hire_role,candidate_name,placed_at) values (1,1,'setter','S','2026-10-05'); $(chk "(select not has_guarantee and guarantee_ends_at is null and not guarantee_active from crm_v2.v_placements where placement_id=1)")"
 t_ok "free job post won with no payment" "$freepost"
 t_ok "cross-sell Ops after DFY"          "$won1 $rita_dfy insert into crm_v2.deals(contact_id,deal_type,parent_contract_id,offer_id,created_at) values (2,'cross_sell',2,4,'2026-11-01')"
+
+echo "== Training terms and continuation"
+t497 "\$497 continuation before day 91"      "$won497 insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,billing_month,list_amount) values (1,12,'2027-01-01 12:00','2027-01-01',97)"
+t497 "continuation after the customer churned" "$won497 update crm_v2.enrollments set status='churned', status_changed_at='2027-01-02 13:00', status_reason_code='ec_canceled_continuation' where enrollment_id=1; insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,billing_month,list_amount) values (1,12,'2027-01-03 12:00','2027-01-01',97)"
+t497 "continuation fee without billing month" "$won497 insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,list_amount) values (1,12,'2027-01-03 12:00',97)"
+t497 "continuation at the wrong price"      "$won497 insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,billing_month,list_amount) values (1,12,'2027-01-03 12:00','2027-01-01',497)"
+t "\$5k continuation before the year ends" "$won1 insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,billing_month,list_amount) values (1,13,'2027-06-01 12:00','2027-06-01',97)"
+t "continuation after the \$5k program completed" "$won1 update crm_v2.enrollments set status='completed', completed_at='2027-10-04 12:05' where enrollment_id=1; insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,billing_month,list_amount) values (1,13,'2027-10-10 12:00','2027-10-01',97)"
+t "program_ends_at typed by hand"        "$won1 update crm_v2.enrollments set program_ends_at='2027-01-01' where enrollment_id=1"
+t "continuation start on a non-monthly rule" "insert into crm_v2.offer_fee_rules(offer_id,fee_code,fee_type,amount,starts_after_days,description) values (5,'x','signing_flat',1,30,'x')"
+t_ok "\$5k term is 365 days, signing price unchanged" "$won1 $(chk "(select program_ends_at = started_at + interval '365 days' from crm_v2.enrollments where enrollment_id=1) and crm_v2.offer_signing_price(5) = 5000 and crm_v2.offer_signing_price(6) = 497")"
+t497_ok "\$497 term is 90 days, \$97 from day 91 is not expansion" "$won497 insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,billing_month,list_amount) values (1,12,'2027-01-02 12:05','2027-01-01',97); $(chk "(select program_ends_at = started_at + interval '90 days' from crm_v2.enrollments where enrollment_id=1) and (select converted_to_continuation and continuation_months = 1 from crm_v2.v_training_retention where enrollment_id=1) and (select usage_fees_after_signing = 0 from crm_v2.v_contract_financials where contract_id=1)")"
+t497_ok "\$497 cancel at day 90 = churn at term end" "$won497 update crm_v2.enrollments set status='churned', status_changed_at='2027-01-02 12:05', status_reason_code='ec_canceled_continuation' where enrollment_id=1; $(chk "(select churned_at_term_end and not churned_during_program from crm_v2.v_training_retention where enrollment_id=1)")"
+t_ok "\$5k opt-in continuation after the year" "$won1 insert into crm_v2.contract_fees(contract_id,fee_rule_id,incurred_at,billing_month,list_amount) values (1,13,'2027-10-04 12:05','2027-10-01',97); $(chk "(select converted_to_continuation and not churned_at_term_end from crm_v2.v_training_retention where enrollment_id=1)")"
+t_ok "\$5k not opting in = completed, not churn" "$won1 update crm_v2.enrollments set status='completed', completed_at='2027-10-04 12:05' where enrollment_id=1; $(chk "(select declined_continuation and not churned_at_term_end and not churned_during_program from crm_v2.v_training_retention where enrollment_id=1)")"
+t_ok "closer plans: 9% to \$100k and 3% to \$300k" "$(chk "(select percent_rate = 0.09 and earnings_cap = 100000 from crm_v2.offer_fee_rules where fee_code='dfy_closer_plan_9pct') and (select percent_rate = 0.03 and earnings_cap = 300000 from crm_v2.offer_fee_rules where fee_code='dfy_closer_plan_3pct') and (select count(*) = 2 from crm_v2.offer_fee_rules where fee_type='per_hire_percent')")"
 
 echo "== Activities"
 onb="insert into crm_v2.appointments(appointment_type,enrollment_id,host_rep_id,booking_method,booked_at,scheduled_start,scheduled_end"
