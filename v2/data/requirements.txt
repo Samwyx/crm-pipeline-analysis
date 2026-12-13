@@ -1,0 +1,2 @@
+# The generator uses only the Python standard library (Python 3.9 or newer, for zoneinfo).
+# Nothing to install.
