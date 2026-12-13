@@ -22,11 +22,26 @@ All figures were computed in SQL against the Supabase `crm` schema and match the
 
 ## Dashboard
 
-Live report (Looker Studio, public link): [CRM Pipeline Analysis](https://datastudio.google.com/reporting/77638945-03cb-4aa7-8e0f-95f4b0f22e1d)
+![CRM Pipeline Analysis dashboard in Looker Studio](images/dashboard.png)
 
-![CRM Pipeline Analysis dashboard](images/dashboard.png)
+[Open the live dashboard in Looker Studio](https://datastudio.google.com/reporting/77638945-03cb-4aa7-8e0f-95f4b0f22e1d)
 
-The dashboard has four KPI cards (won revenue, won deals, closed deals, win rate), an agent leaderboard sorted by won revenue, a pipeline-by-stage bar chart, and a monthly trend of won revenue and won deals. A date range control on `close_date` filters every chart.
+The data is the Kaggle CRM sales opportunities dataset (8,800 opportunities), loaded into Supabase Postgres and read through the Looker query in `sql/06_looker_data_source.sql`.
+
+| Metric | Value |
+| --- | --- |
+| Won revenue | $10,005,534 |
+| Won deals | 4,238 |
+| Closed deals | 6,711 |
+| Win rate | 63.15% |
+
+### Key findings
+
+- Agent win rates sit in a narrow band, roughly 55% to 70%, while won revenue per agent runs from about $123K to $1.15M. The performance gaps come from deal volume and deal size, not from close rate.
+- Won revenue peaks in the quarter-end months (March, June, September and December).
+- GTX Pro drives about 35% of won revenue.
+
+The dashboard has KPI scorecards, an agents leaderboard (closed deals, won deals, won revenue and win rate), deals per stage, and a monthly trend of won revenue and won deals with a date-range filter.
 
 ## Data and schema
 
