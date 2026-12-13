@@ -38,12 +38,12 @@ set timezone = 'America/New_York';
 begin;
 
 -- People and config -------------------------------------------------------
-insert into crm_v2.teams (name) values ('Nomadic Closer');
+insert into crm_v2.teams (name) values ('Sales team');
 insert into crm_v2.reps (full_name, email, hired_at) values
-  ('Sofia Setter', 'sofia@nc.test', '2025-01-01'),
-  ('Carlos Closer', 'carlos@nc.test', '2025-01-01'),
-  ('Ana Success', 'ana@nc.test', '2025-01-01'),
-  ('Mia Manager', 'mia@nc.test', '2025-01-01');
+  ('Sofia Setter', 'sofia@example.com', '2025-01-01'),
+  ('Carlos Closer', 'carlos@example.com', '2025-01-01'),
+  ('Ana Success', 'ana@example.com', '2025-01-01'),
+  ('Mia Manager', 'mia@example.com', '2025-01-01');
 insert into crm_v2.rep_role_assignments (rep_id, team_id, role, valid_from) values
   (1, 1, 'setter', '2025-01-01'), (2, 1, 'closer', '2025-01-01'),
   (3, 1, 'customer_success', '2025-01-01'), (4, 1, 'manager', '2025-01-01');
@@ -53,14 +53,14 @@ insert into crm_v2.ad_spend_daily (campaign_id, spend_date, spend_amount, impres
   (1, '2026-10-01', 150, 20000, 300), (1, '2026-10-02', 150, 21000, 310), (1, '2026-11-01', 400, 50000, 700);
 
 insert into crm_v2.contacts (full_name, email, company_name, is_partner, created_at) values
-  ('Luis', 'luis@x.test', null, false, '2026-10-01 09:00'),
-  ('Pat Partner', 'pat@x.test', 'Pat Media', true, '2026-09-01 09:00'),
-  ('Rita', 'rita@acme.test', 'Acme', false, '2026-10-10 09:00'),
-  ('Nina', 'nina@x.test', null, false, '2026-10-15 10:00'),
-  ('Omar', 'omar@x.test', null, false, '2026-10-20 10:00'),
-  ('Fred', 'fred@fredco.test', 'FredCo', false, '2026-11-03 10:00'),
-  ('Gina', 'gina@x.test', null, false, '2026-11-05 10:00'),
-  ('Hugo', 'hugo@x.test', null, false, '2026-11-28 10:00');
+  ('Luis', 'luis@example.com', null, false, '2026-10-01 09:00'),
+  ('Pat Partner', 'pat@example.com', 'Pat Media', true, '2026-09-01 09:00'),
+  ('Rita', 'rita@example.com', 'Acme', false, '2026-10-10 09:00'),
+  ('Nina', 'nina@example.com', null, false, '2026-10-15 10:00'),
+  ('Omar', 'omar@example.com', null, false, '2026-10-20 10:00'),
+  ('Fred', 'fred@example.com', 'FredCo', false, '2026-11-03 10:00'),
+  ('Gina', 'gina@example.com', null, false, '2026-11-05 10:00'),
+  ('Hugo', 'hugo@example.com', null, false, '2026-11-28 10:00');
 
 insert into crm_v2.touchpoints (contact_id, touched_at, touch_type, channel_code, campaign_id, referred_by_contact_id, utm_source, utm_campaign) values
   (1, '2026-10-01 09:00', 'ad_click',        'paid_social',      1, null, 'meta', 'trn_q4'),   -- 1
@@ -325,7 +325,7 @@ insert into crm_v2.appointments (appointment_type, deal_id, host_rep_id, booking
 -- company buys DFY Ops systems. Decision 2026-12-02: that is NEW BUSINESS, with its
 -- own lead and a different buyer contact; sourced_from_contract_id keeps the link.
 insert into crm_v2.contacts (full_name, email, company_name, is_partner, created_at) values
-  ('Owen Owner', 'owen@brightsales.test', 'Bright Sales', false, '2026-11-20 09:00');                       -- contact 9
+  ('Owen Owner', 'owen@example.com', 'Bright Sales', false, '2026-11-20 09:00');                       -- contact 9
 insert into crm_v2.touchpoints (contact_id, touched_at, touch_type, channel_code, referred_by_contact_id) values
   (9, '2026-11-20 09:00', 'referral', 'referral', 1);                                                        -- touch 10
 insert into crm_v2.leads (contact_id, business_line, source_touchpoint_id, created_at, intel_score, intel_scored_at, sourced_from_contract_id) values
@@ -362,7 +362,7 @@ declare
   v_c bigint; v_t bigint; v_l bigint; v_d bigint; v_k bigint; v_pp bigint; v_i bigint; v_amt numeric;
   v_t0 timestamptz := p_won_at - interval '2 days';
 begin
-  insert into crm_v2.contacts (full_name, email, created_at) values (p_name, lower(p_name) || '@x.test', v_t0) returning contact_id into v_c;
+  insert into crm_v2.contacts (full_name, email, created_at) values (p_name, lower(p_name) || '@example.com', v_t0) returning contact_id into v_c;
   insert into crm_v2.touchpoints (contact_id, touched_at, touch_type, channel_code, utm_source)
   values (v_c, v_t0, 'calendar_booking', 'organic_search', 'google') returning touchpoint_id into v_t;
   insert into crm_v2.leads (contact_id, business_line, source_touchpoint_id, created_at, intel_score, intel_scored_at)
@@ -483,6 +483,15 @@ select contract_id, deal_type, signing_value, usage_fees_after_signing, continua
 select * from crm_v2.v_bowtie_left_monthly order by month;
 \echo '== bowtie right (CR7 = DFY recruitment only)'
 select * from crm_v2.v_bowtie_right_monthly order by cohort_month;
+-- Decision 40: Rita's Ops month 2 ($5,000, December) is retained recurring revenue, not expansion.
+do $chk$
+declare r record;
+begin
+  select * into r from crm_v2.v_bowtie_right_monthly where cohort_month = '2026-10-01';
+  if r.retained_recurring_revenue <> 5000 or r.expansion_revenue <> 27000 or r.retained_base <> 6497 then
+    raise exception 'decision 40 check failed: recurring %, expansion %, base %', r.retained_recurring_revenue, r.expansion_revenue, r.retained_base;
+  end if;
+end $chk$;
 \echo '== follow-up effectiveness'
 select deal_id, followup_touches, days_to_first_follow_up, first_followup_on_time, is_won from crm_v2.v_followup_deals order by deal_id;
 select * from crm_v2.v_followup_effectiveness;
