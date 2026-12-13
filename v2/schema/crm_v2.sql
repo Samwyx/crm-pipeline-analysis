@@ -188,13 +188,18 @@ create table crm_v2.offers (
   -- replacement guarantee.
   has_onboarding             boolean not null default false,
   has_replacement_guarantee  boolean not null default false,
+  -- Decision 2026-12-12: training programs have a fixed term, then an optional
+  -- or automatic $97/month continuation.
+  program_days      integer check (program_days > 0),          -- term length; null = no fixed term
+  continuation_mode text check (continuation_mode in ('automatic', 'opt_in')),
   description       text,
   is_active         boolean not null default true,
   created_at        timestamptz not null default now(),
-  updated_at        timestamptz not null default now()
+  updated_at        timestamptz not null default now(),
+  constraint continuation_needs_term check (continuation_mode is null or program_days is not null)
 );
 comment on table crm_v2.offers is
-  'Products and services sold. Grain: offer. first_value_rule says what counts as the first real result (time to first value). has_onboarding: the offer has an onboarding call within 5 days of the win (CR7). has_replacement_guarantee: placements can be replaced under guarantee. Both are true only for DFY recruitment.';
+  'Products and services sold. Grain: offer. first_value_rule says what counts as the first real result (time to first value). has_onboarding: the offer has an onboarding call within 5 days of the win (CR7). has_replacement_guarantee: placements can be replaced under guarantee. Both are true only for DFY recruitment. program_days = program term (training: $497 = 90 days, $5k = 365 days). continuation_mode = what happens after the term: automatic ($497: $97/month starts on day 91 unless canceled; canceling = churn) or opt_in ($5k: $97/month only if the customer wants; not opting in = completed, not churn).';
 
 -- Pricing: one row per fee an offer can charge.
 create table crm_v2.offer_fee_rules (
@@ -207,6 +212,7 @@ create table crm_v2.offer_fee_rules (
   percent_rate    numeric(6,4),              -- per_hire_percent only, 0.09 = 9% of the placed closer's earnings
   earnings_cap    numeric(12,2),             -- per_hire_percent only: the fee accrues until the closer's cumulative earnings reach this cap
   price_pending   boolean not null default false,  -- true = the fee exists but its price is not known yet (amount stays null)
+  starts_after_days integer,                     -- continuation fees: monthly fee that starts only after this many days from the win (the program term)
   description     text not null,
   created_at      timestamptz not null default now(),
   updated_at      timestamptz not null default now(),
@@ -218,11 +224,12 @@ create table crm_v2.offer_fee_rules (
           and ((amount >= 0 and not price_pending) or (amount is null and price_pending)))
     or (fee_type = 'per_hire_percent'
           and amount is null and not price_pending and hire_role = 'closer'
-          and percent_rate > 0 and percent_rate < 1 and earnings_cap > 0))
+          and percent_rate > 0 and percent_rate < 1 and earnings_cap > 0)),
+  constraint continuation_is_monthly check (starts_after_days is null or (fee_type = 'monthly_recurring' and starts_after_days > 0))
 );
 create index on crm_v2.offer_fee_rules (offer_id, fee_type);
 comment on table crm_v2.offer_fee_rules is
-  'Price list. Grain: one fee an offer can charge. signing_flat = charged once at signing; per_job_post = each job post; per_hire_flat = each placement; per_hire_percent = a closer plan: percent_rate of the closer''s earnings as they accrue, until cumulative earnings reach earnings_cap; monthly_recurring = each billing month. price_pending = price not decided yet (no fee can be charged).';
+  'Price list. Grain: one fee an offer can charge. signing_flat = charged once at signing; per_job_post = each job post; per_hire_flat = each placement; per_hire_percent = a closer plan: percent_rate of the closer''s earnings as they accrue, until cumulative earnings reach earnings_cap; monthly_recurring = each billing month; with starts_after_days it is a continuation fee (training $97/month after the program term), counted as recurring kept revenue, not expansion. price_pending = price not decided yet (no fee can be charged).';
 
 -- The offer ladder: which purchase after which counts as upsell or cross-sell.
 create table crm_v2.offer_ladder (
@@ -783,6 +790,7 @@ create table crm_v2.enrollments (
   contact_id             bigint not null references crm_v2.contacts,
   offer_id               bigint not null references crm_v2.offers,
   started_at             timestamptz not null,       -- = won_at (lifecycle: customer and onboarding entry)
+  program_ends_at        timestamptz,                -- training: started_at + offers.program_days (set by trigger, fixed)
   community_joined_at    timestamptz,                -- training offers: joined the community (first value with first payment)
   systems_live_at        timestamptz,                -- Ops systems: the day the systems go live (first value)
   status                 crm_v2.enrollment_status not null default 'active',
@@ -800,7 +808,7 @@ create table crm_v2.enrollments (
 create index on crm_v2.enrollments (contact_id);
 create index on crm_v2.enrollments (status);
 comment on table crm_v2.enrollments is
-  'Delivery record for a won contract. Grain: contract. First value: recruitment = first placement; training = first cleared payment plus community join; Ops systems = systems live. Onboarding call: DFY recruitment only, held within 5 days of the win (started_at = won timestamp).';
+  'Delivery record for a won contract. Grain: contract. First value: recruitment = first placement; training = first cleared payment plus community join; Ops systems = systems live. Onboarding call: DFY recruitment only, held within 5 days of the win (started_at = won timestamp). program_ends_at = end of the training term; continuation months are contract_fees of the continuation rule.';
 
 alter table crm_v2.appointments
   add constraint appointments_enrollment_fk foreign key (enrollment_id) references crm_v2.enrollments;
@@ -973,6 +981,7 @@ returns numeric language sql stable as $$
   select coalesce(sum(amount), 0)
     from crm_v2.offer_fee_rules
    where offer_id = p_offer_id and fee_type in ('signing_flat', 'per_job_post', 'monthly_recurring')
+     and starts_after_days is null   -- continuation fees are not due at signing
 $$;
 
 -- 10e. LEADS
@@ -1330,6 +1339,7 @@ declare
   v_jp    crm_v2.job_posts%rowtype;
   v_p     crm_v2.placements%rowtype;
   v_e     crm_v2.closer_earnings%rowtype;
+  v_en    crm_v2.enrollments%rowtype;
   v_list  numeric(12,2);
 begin
   select * into v_k from crm_v2.contracts where contract_id = new.contract_id;
@@ -1385,6 +1395,23 @@ begin
     when 'monthly_recurring' then
       if new.incurred_at < v_k.signed_at then
         raise exception 'monthly fee before signing';
+      end if;
+      if v_r.starts_after_days is not null then
+        -- Continuation fee (decision 2026-12-12): only after the program term,
+        -- and only while the enrollment is still going.
+        select * into v_en from crm_v2.enrollments where contract_id = new.contract_id;
+        if v_en.enrollment_id is null then
+          raise exception 'continuation fee % needs a won contract (enrollment)', v_r.fee_code;
+        end if;
+        if new.incurred_at < v_en.started_at + make_interval(days => v_r.starts_after_days)
+           or new.billing_month < date_trunc('month', (v_en.started_at + make_interval(days => v_r.starts_after_days)) at time zone 'America/New_York')::date then
+          raise exception 'continuation fee % starts only after the % day program (from %)', v_r.fee_code, v_r.starts_after_days,
+            v_en.started_at + make_interval(days => v_r.starts_after_days);
+        end if;
+        if (v_en.status = 'churned' and v_en.status_changed_at <= new.incurred_at)
+           or (v_en.status = 'completed' and v_en.completed_at <= new.incurred_at) then
+          raise exception 'continuation fee % after the enrollment ended (%)', v_r.fee_code, v_en.status;
+        end if;
       end if;
       v_list := v_r.amount;
   end case;
@@ -1540,7 +1567,16 @@ end $$;
 
 create function crm_v2.trg_enrollments_before() returns trigger
 language plpgsql as $$
+declare
+  v_days integer;
 begin
+  -- Program term end (decision 2026-12-12): set from the offer, never typed.
+  select program_days into v_days from crm_v2.offers where offer_id = new.offer_id;
+  if tg_op = 'INSERT' then
+    new.program_ends_at := new.started_at + make_interval(days => v_days);
+  elsif new.program_ends_at is distinct from old.program_ends_at or new.started_at is distinct from old.started_at then
+    raise exception 'enrollments.started_at and program_ends_at are fixed (program_ends_at = started_at + offer program_days)';
+  end if;
   perform crm_v2.assert_reason(new.status_reason_code,
     case new.status when 'paused' then '{enrollment_pause}'::crm_v2.reason_category[]
                     else '{enrollment_churn}' end,
@@ -1821,6 +1857,7 @@ insert into crm_v2.reason_codes (reason_code, category, label) values
   ('ec_no_longer_needed',   'enrollment_churn', 'No longer needs the service'),
   ('ec_refunded',           'enrollment_churn', 'Left with a refund'),
   ('ec_payment_default',    'enrollment_churn', 'Stopped paying'),
+  ('ec_canceled_continuation', 'enrollment_churn', 'Canceled the $97/month continuation'),
   ('pe_quit',               'placement_end',    'Placed rep quit'),
   ('pe_let_go',             'placement_end',    'Customer let the placed rep go'),
   ('pe_no_start',           'placement_end',    'Placed rep never started');
@@ -1838,38 +1875,40 @@ insert into crm_v2.marketing_channels (channel_code, display_name, is_paid) valu
   ('direct',           'Direct or unknown',           false);
 
 -- Nomadic Closer offer catalog (decision 2026-12-01).
-insert into crm_v2.offers (offer_code, name, business_line, customer_type, first_value_rule, has_onboarding, has_replacement_guarantee, description) values
-  ('rec_free_job_post', 'Free job post',            'recruitment', 'b2b', 'first_placement', false, false,
+insert into crm_v2.offers (offer_code, name, business_line, customer_type, first_value_rule, has_onboarding, has_replacement_guarantee, program_days, continuation_mode, description) values
+  ('rec_free_job_post', 'Free job post',            'recruitment', 'b2b', 'first_placement', false, false, null, null,
    'Recruitment, free tier: the company posts a job at no cost. No onboarding call, no replacement guarantee.'),
-  ('rec_diy',           'DIY recruitment',          'recruitment', 'b2b', 'first_placement', false, false,
+  ('rec_diy',           'DIY recruitment',          'recruitment', 'b2b', 'first_placement', false, false, null, null,
    'Recruitment, do it yourself: $497 per job post. No onboarding call, no replacement guarantee.'),
-  ('rec_dfy',           'DFY recruitment',          'recruitment', 'b2b', 'first_placement', true,  true,
+  ('rec_dfy',           'DFY recruitment',          'recruitment', 'b2b', 'first_placement', true,  true, null, null,
    'Recruitment, done for you: $1,000 admin fee to open the account, then a fee per hire (setter $3k, CSM $5k, sales manager $5k; closers: 9% of earnings up to $100k earned, or 3% up to $300k earned). Onboarding call within 5 days of the win; replacement guarantee.'),
-  ('ops_dfy_systems',   'DFY Ops systems',          'operations',  'b2b', 'systems_live', false, false,
+  ('ops_dfy_systems',   'DFY Ops systems',          'operations',  'b2b', 'systems_live', false, false, null, null,
    'Done-for-you sales operations systems, $5,000 per month, recurring. Cross-sell after recruitment, new business otherwise. No onboarding call.'),
-  ('trn_sales_training_5k', 'Sales training ($5k)', 'training',    'b2c', 'payment_and_community', false, false,
-   'Sales coaching and training program, $5,000. No onboarding call.'),
-  ('trn_training_program_497', 'Training program ($497)', 'training', 'b2c', 'payment_and_community', false, false,
-   'Entry training program, $497. No onboarding call.');
+  ('trn_sales_training_5k', 'Sales training ($5k)', 'training',    'b2c', 'payment_and_community', false, false, 365, 'opt_in',
+   'Sales coaching and training program, $5,000, 1-year program. After the year the customer may continue at $97/month if they want (opt-in). No onboarding call.'),
+  ('trn_training_program_497', 'Training program ($497)', 'training', 'b2c', 'payment_and_community', false, false, 90, 'automatic',
+   'Entry training program, $497, 90-day program. From day 91 the customer keeps paying $97/month unless they cancel (canceling = churn). No onboarding call.');
 -- offer_id follows the order above: 1 free job post, 2 DIY, 3 DFY, 4 Ops systems, 5 training 5k, 6 training 497.
 
-insert into crm_v2.offer_fee_rules (offer_id, fee_code, fee_type, hire_role, amount, percent_rate, earnings_cap, price_pending, description)
-select o.offer_id, v.fee_code, v.fee_type::crm_v2.fee_type, v.hire_role::crm_v2.hire_role, v.amount, v.percent_rate, v.earnings_cap, v.price_pending, v.description
+insert into crm_v2.offer_fee_rules (offer_id, fee_code, fee_type, hire_role, amount, percent_rate, earnings_cap, price_pending, starts_after_days, description)
+select o.offer_id, v.fee_code, v.fee_type::crm_v2.fee_type, v.hire_role::crm_v2.hire_role, v.amount, v.percent_rate, v.earnings_cap, v.price_pending, v.starts_after_days, v.description
   from (values
-    (1, 'rec_free_job_post',        'free_job_post_fee',     'per_job_post',      null,            0.00, null,       null,  false, 'Free job post: $0 per post.'),
-    (2, 'rec_diy',                  'diy_job_post_fee',      'per_job_post',      null,          497.00, null,       null,  false, 'DIY: $497 per job post.'),
-    (3, 'rec_dfy',                  'dfy_admin_fee',         'signing_flat',      null,         1000.00, null,       null,  false, 'DFY: $1,000 admin fee to open the account.'),
-    (4, 'rec_dfy',                  'dfy_hire_setter',       'per_hire_flat',     'setter',     3000.00, null,       null,  false, 'DFY: $3,000 upfront per setter hired. 30-day replacement guarantee.'),
-    (5, 'rec_dfy',                  'dfy_hire_csm',          'per_hire_flat',     'csm',        5000.00, null,       null,  false, 'DFY: $5,000 upfront per CSM hired. 30-day replacement guarantee.'),
-    (6, 'rec_dfy',                  'dfy_closer_plan_9pct',  'per_hire_percent',  'closer',        null, 0.0900, 100000.00, false, 'DFY closer plan A: 9% of the placed closer''s earnings as they accrue, until the closer has earned $100,000. Replacement guarantee until the cap is reached.'),
-    (7, 'rec_dfy',                  'dfy_closer_plan_3pct',  'per_hire_percent',  'closer',        null, 0.0300, 300000.00, false, 'DFY closer plan B: 3% of the placed closer''s earnings as they accrue, until the closer has earned $300,000. Replacement guarantee until the cap is reached.'),
-    (8, 'ops_dfy_systems',          'ops_monthly_fee',       'monthly_recurring', null,         5000.00, null,       null,  false, 'DFY Ops systems: $5,000 per month.'),
-    (9, 'trn_sales_training_5k',    'training_5k_fee',       'signing_flat',      null,         5000.00, null,       null,  false, 'Sales training: $5,000 (payment plans allowed).'),
-    (10, 'trn_training_program_497', 'training_497_fee',     'signing_flat',      null,          497.00, null,       null,  false, 'Training program: $497.'),
-    (11, 'rec_dfy',                 'dfy_hire_sales_manager','per_hire_flat',     'sales_manager', 5000.00, null,     null,  false, 'DFY: $5,000 upfront per sales manager hired (Samuel, 2026-12-03). 30-day replacement guarantee.')
-  ) as v(seq, offer_code, fee_code, fee_type, hire_role, amount, percent_rate, earnings_cap, price_pending, description)
+    (1, 'rec_free_job_post',        'free_job_post_fee',     'per_job_post',      null,            0.00, null,       null,  false, null, 'Free job post: $0 per post.'),
+    (2, 'rec_diy',                  'diy_job_post_fee',      'per_job_post',      null,          497.00, null,       null,  false, null, 'DIY: $497 per job post.'),
+    (3, 'rec_dfy',                  'dfy_admin_fee',         'signing_flat',      null,         1000.00, null,       null,  false, null, 'DFY: $1,000 admin fee to open the account.'),
+    (4, 'rec_dfy',                  'dfy_hire_setter',       'per_hire_flat',     'setter',     3000.00, null,       null,  false, null, 'DFY: $3,000 upfront per setter hired. 30-day replacement guarantee.'),
+    (5, 'rec_dfy',                  'dfy_hire_csm',          'per_hire_flat',     'csm',        5000.00, null,       null,  false, null, 'DFY: $5,000 upfront per CSM hired. 30-day replacement guarantee.'),
+    (6, 'rec_dfy',                  'dfy_closer_plan_9pct',  'per_hire_percent',  'closer',        null, 0.0900, 100000.00, false, null, 'DFY closer plan A: 9% of the placed closer''s earnings as they accrue, until the closer has earned $100,000. Replacement guarantee until the cap is reached.'),
+    (7, 'rec_dfy',                  'dfy_closer_plan_3pct',  'per_hire_percent',  'closer',        null, 0.0300, 300000.00, false, null, 'DFY closer plan B: 3% of the placed closer''s earnings as they accrue, until the closer has earned $300,000. Replacement guarantee until the cap is reached.'),
+    (8, 'ops_dfy_systems',          'ops_monthly_fee',       'monthly_recurring', null,         5000.00, null,       null,  false, null, 'DFY Ops systems: $5,000 per month.'),
+    (9, 'trn_sales_training_5k',    'training_5k_fee',       'signing_flat',      null,         5000.00, null,       null,  false, null, 'Sales training: $5,000 (payment plans allowed).'),
+    (10, 'trn_training_program_497', 'training_497_fee',     'signing_flat',      null,          497.00, null,       null,  false, null, 'Training program: $497.'),
+    (11, 'rec_dfy',                 'dfy_hire_sales_manager','per_hire_flat',     'sales_manager', 5000.00, null,     null,  false, null, 'DFY: $5,000 upfront per sales manager hired (Samuel, 2026-12-03). 30-day replacement guarantee.'),
+    (12, 'trn_training_program_497', 'training_497_continuation', 'monthly_recurring', null, 97.00, null, null, false, 90,  '$497 program continuation: $97 per month from day 91, automatic unless canceled (canceling = churn). Recurring kept revenue, not expansion.'),
+    (13, 'trn_sales_training_5k',  'training_5k_continuation',  'monthly_recurring', null, 97.00, null, null, false, 365, '$5k program continuation: $97 per month after the 1-year program, only if the customer opts in. Recurring kept revenue, not expansion.')
+  ) as v(seq, offer_code, fee_code, fee_type, hire_role, amount, percent_rate, earnings_cap, price_pending, starts_after_days, description)
   join crm_v2.offers o on o.offer_code = v.offer_code
- order by v.seq;   -- keeps fee_rule_id in this order (1 to 11)
+ order by v.seq;   -- keeps fee_rule_id in this order (1 to 13)
 
 -- Offer ladder (decisions 2026-12-01 and 2026-12-02): upsell and cross-sell paths, no time window.
 -- Anything not listed is new business, for example $5k training to $497, or a
@@ -2205,10 +2244,14 @@ with fees as (
          coalesce(sum(f.list_amount)     filter (where f.incurred_at <= k.signed_at), 0) as signing_list_value,
          coalesce(sum(f.discount_amount) filter (where f.incurred_at <= k.signed_at), 0) as signing_discount,
          coalesce(sum(f.amount)          filter (where f.incurred_at <= k.signed_at), 0) as signing_value,
-         coalesce(sum(f.amount)          filter (where f.incurred_at >  k.signed_at and f.incurred_at <= now()), 0) as usage_fees,
+         coalesce(sum(f.amount)          filter (where f.incurred_at >  k.signed_at and f.incurred_at <= now()
+                                                   and r.starts_after_days is null), 0) as usage_fees,
+         coalesce(sum(f.amount)          filter (where f.incurred_at >  k.signed_at and f.incurred_at <= now()
+                                                   and r.starts_after_days is not null), 0) as continuation_fees,
          count(*)                         filter (where f.incurred_at <= k.signed_at)    as signing_fee_rows
     from crm_v2.contract_fees f
     join crm_v2.contracts k on k.contract_id = f.contract_id
+    join crm_v2.offer_fee_rules r on r.fee_rule_id = f.fee_rule_id
    group by f.contract_id
 ), cash as (
   select contract_id,
@@ -2251,7 +2294,8 @@ select k.contract_id,
        coalesce(fe.signing_discount, 0)                                      as signing_discount,
        coalesce(fe.signing_value, 0)                                         as signing_value,
        coalesce(fe.usage_fees, 0)                                            as usage_fees_after_signing,
-       coalesce(fe.signing_value, 0) + coalesce(fe.usage_fees, 0)            as total_billed,
+       coalesce(fe.continuation_fees, 0)                                     as continuation_fees,
+       coalesce(fe.signing_value, 0) + coalesce(fe.usage_fees, 0) + coalesce(fe.continuation_fees, 0) as total_billed,
        coalesce(fe.signing_fee_rows, 0)                                      as signing_fee_rows,
        coalesce(c.gross_collected, 0)                                        as gross_collected,
        coalesce(c.refunded, 0)                                               as refunded,
@@ -2262,15 +2306,15 @@ select k.contract_id,
        coalesce(c.failed_charges, 0)                                         as failed_charges,
        c.first_payment_at,
        coalesce(op.amount, 0) + coalesce(s.current_plan_due_to_date, 0)
-         + coalesce(fe.usage_fees, 0)                                        as due_to_date,
+         + coalesce(fe.usage_fees, 0) + coalesce(fe.continuation_fees, 0)   as due_to_date,
        round(coalesce(c.gross_collected, 0)
-             / nullif(coalesce(op.amount, 0) + coalesce(s.current_plan_due_to_date, 0) + coalesce(fe.usage_fees, 0), 0), 4) as collection_rate,
+             / nullif(coalesce(op.amount, 0) + coalesce(s.current_plan_due_to_date, 0) + coalesce(fe.usage_fees, 0) + coalesce(fe.continuation_fees, 0), 0), 4) as collection_rate,
        round(coalesce(c.refunded, 0) / nullif(c.gross_collected, 0), 4)      as refund_rate,
        case when k.status = 'active'
-            then greatest(coalesce(fe.signing_value, 0) + coalesce(fe.usage_fees, 0) - coalesce(c.gross_collected, 0), 0)
+            then greatest(coalesce(fe.signing_value, 0) + coalesce(fe.usage_fees, 0) + coalesce(fe.continuation_fees, 0) - coalesce(c.gross_collected, 0), 0)
             else 0 end                                                       as outstanding_balance,
        case when k.status = 'defaulted'
-            then greatest(coalesce(fe.signing_value, 0) + coalesce(fe.usage_fees, 0) - coalesce(c.gross_collected, 0), 0)
+            then greatest(coalesce(fe.signing_value, 0) + coalesce(fe.usage_fees, 0) + coalesce(fe.continuation_fees, 0) - coalesce(c.gross_collected, 0), 0)
             else 0 end                                                       as written_off,
        coalesce(fe.signing_value, 0) - coalesce(op.amount, 0) - coalesce(s.current_plan_scheduled, 0) as schedule_gap
   from crm_v2.contracts k
@@ -2281,7 +2325,7 @@ select k.contract_id,
   left join sched s             on s.contract_id  = k.contract_id
   left join paid_on_old_plans op on op.contract_id = k.contract_id;
 comment on view crm_v2.v_contract_financials is
-  'Grain: contract. signing_value = committed revenue (fees incurred at signing, after discounts). usage_fees_after_signing = later hires, job posts and billing months (usage expansion). net_cash = charges - refunds - chargebacks + reversals. schedule_gap should be 0 (the payment plan covers the signing value).';
+  'Grain: contract. signing_value = committed revenue (fees incurred at signing, after discounts). usage_fees_after_signing = later hires, job posts and Ops billing months (usage expansion). continuation_fees = training $97/month continuation (recurring kept revenue, not expansion; decision 2026-12-12). net_cash = charges - refunds - chargebacks + reversals. schedule_gap should be 0 (the payment plan covers the signing value).';
 
 -- 12i. Contract family tree: every contract mapped to the new_business contract it grew from.
 create view crm_v2.v_contract_roots as
@@ -2377,6 +2421,112 @@ select e.enrollment_id,
   left join onb on onb.enrollment_id = e.enrollment_id;
 comment on view crm_v2.v_enrollment_health is
   'Grain: enrollment. Onboarding success for DFY recruitment only (call held within 5 days of the win; NULL for offers without onboarding), time to first value by offer rule, churn before first value.';
+
+-- 12j1. Training retention (decision 2026-12-12). Grain: training enrollment.
+--   $497: 90-day program, $97/month continuation starts automatically on day 91;
+--         canceling at that point = churn at term end.
+--   $5k : 1-year program, $97/month continuation only if the customer opts in;
+--         not opting in = completed (counted in the renewal rate, not churn).
+create view crm_v2.v_training_retention as
+with cont as (
+  select f.contract_id,
+         count(*)              as continuation_months,
+         min(f.billing_month)  as first_continuation_month,
+         max(f.billing_month)  as last_continuation_month,
+         sum(f.amount)         as continuation_billed
+    from crm_v2.contract_fees f
+    join crm_v2.offer_fee_rules r on r.fee_rule_id = f.fee_rule_id
+   where r.starts_after_days is not null
+   group by f.contract_id
+), base as (
+  select e.enrollment_id, e.contract_id, e.contact_id, o.offer_code, o.program_days, o.continuation_mode,
+         e.started_at, e.program_ends_at, e.status, e.status_changed_at, e.status_reason_code, e.completed_at,
+         case when e.status = 'churned' then e.status_changed_at end           as churned_at,
+         coalesce(c.continuation_months, 0)                                    as continuation_months,
+         c.first_continuation_month, c.last_continuation_month,
+         coalesce(c.continuation_billed, 0)                                    as continuation_billed
+    from crm_v2.enrollments e
+    join crm_v2.offers o on o.offer_id = e.offer_id
+    left join cont c on c.contract_id = e.contract_id
+   where o.business_line = 'training'
+)
+select b.*,
+       crm_v2.biz_month(b.program_ends_at)                                   as term_end_month,
+       now() >= b.program_ends_at                                            as term_ended,
+       case when now() >= b.program_ends_at
+            then coalesce(b.churned_at >= b.program_ends_at, true)
+                 and coalesce(b.completed_at >= b.program_ends_at, true) end as active_at_term_end,
+       coalesce(b.churned_at < b.program_ends_at, false)                     as churned_during_program,
+       b.continuation_months > 0                                             as converted_to_continuation,
+       coalesce(b.continuation_mode = 'automatic' and b.continuation_months = 0
+                and b.churned_at >= b.program_ends_at, false)                as churned_at_term_end,
+       coalesce(b.continuation_mode = 'opt_in' and b.continuation_months = 0
+                and b.status = 'completed' and b.completed_at >= b.program_ends_at, false) as declined_continuation,
+       case when b.continuation_months > 0 and b.status = 'churned' then b.churned_at end as continuation_churned_at,
+       case when b.continuation_months > 0 and b.status = 'completed' then b.completed_at end as continuation_ended_at
+  from base b;
+comment on view crm_v2.v_training_retention is
+  'Grain: training enrollment. Term end (program_ends_at), active at term end (NULL until the term ends), converted to the $97/month continuation, churned at term end ($497 automatic continuation canceled), declined continuation ($5k opt-in not taken: completed, not churn), continuation months billed and continuation churn.';
+
+-- 12j1b. Training retention by month and offer.
+--   Term-end cohort (month of program_ends_at): conversion rate = converted / active at term end.
+--     $497: term_end_churn_rate = churned at term end / active at term end.
+--     $5k : renewal rate = converted / active at term end; decliners completed the program.
+--   Continuation book (month of billing): continuing at start = billed in the previous month,
+--     continuation churn rate = continuation customers who churned in the month / continuing at start.
+create view crm_v2.v_training_retention_monthly as
+with months as (
+  select term_end_month as month, offer_code from crm_v2.v_training_retention where term_ended
+  union
+  select crm_v2.biz_month(continuation_churned_at), offer_code from crm_v2.v_training_retention where continuation_churned_at is not null
+  union
+  select f.billing_month, o.offer_code
+    from crm_v2.contract_fees f
+    join crm_v2.offer_fee_rules r on r.fee_rule_id = f.fee_rule_id
+    join crm_v2.offers o on o.offer_id = r.offer_id
+   where r.starts_after_days is not null and f.incurred_at <= now()
+), billed as (
+  select f.billing_month as month, o.offer_code, f.contract_id, f.amount
+    from crm_v2.contract_fees f
+    join crm_v2.offer_fee_rules r on r.fee_rule_id = f.fee_rule_id
+    join crm_v2.offers o on o.offer_id = r.offer_id
+   where r.starts_after_days is not null and f.incurred_at <= now()
+)
+select m.month,
+       m.offer_code,
+       (select count(*) from crm_v2.v_training_retention t
+         where t.offer_code = m.offer_code and t.term_ended and t.term_end_month = m.month)                         as terms_ended,
+       (select count(*) from crm_v2.v_training_retention t
+         where t.offer_code = m.offer_code and t.term_ended and t.term_end_month = m.month and t.active_at_term_end) as active_at_term_end,
+       (select count(*) from crm_v2.v_training_retention t
+         where t.offer_code = m.offer_code and t.term_ended and t.term_end_month = m.month and t.converted_to_continuation) as converted,
+       (select count(*) from crm_v2.v_training_retention t
+         where t.offer_code = m.offer_code and t.term_ended and t.term_end_month = m.month and t.churned_at_term_end) as churned_at_term_end,
+       (select count(*) from crm_v2.v_training_retention t
+         where t.offer_code = m.offer_code and t.term_ended and t.term_end_month = m.month and t.declined_continuation) as declined_continuation,
+       round((select count(*) filter (where t.converted_to_continuation)::numeric
+                     / nullif(count(*) filter (where t.active_at_term_end), 0)
+                from crm_v2.v_training_retention t
+               where t.offer_code = m.offer_code and t.term_ended and t.term_end_month = m.month), 4)            as continuation_rate,
+       round((select count(*) filter (where t.churned_at_term_end)::numeric
+                     / nullif(count(*) filter (where t.active_at_term_end), 0)
+                from crm_v2.v_training_retention t
+               where t.offer_code = m.offer_code and t.term_ended and t.term_end_month = m.month
+                 and t.continuation_mode = 'automatic'), 4)                                                    as term_end_churn_rate,
+       (select count(distinct b.contract_id) from billed b
+         where b.offer_code = m.offer_code and b.month = (m.month - interval '1 month')::date)                     as continuing_at_start,
+       (select count(distinct b.contract_id) from billed b
+         where b.offer_code = m.offer_code and b.month = m.month)                                                  as continuing_billed,
+       (select count(*) from crm_v2.v_training_retention t
+         where t.offer_code = m.offer_code and crm_v2.biz_month(t.continuation_churned_at) = m.month)              as continuation_churned,
+       round((select count(*) from crm_v2.v_training_retention t
+               where t.offer_code = m.offer_code and crm_v2.biz_month(t.continuation_churned_at) = m.month)::numeric
+             / nullif((select count(distinct b.contract_id) from billed b
+                        where b.offer_code = m.offer_code and b.month = (m.month - interval '1 month')::date), 0), 4) as continuation_churn_rate,
+       coalesce((select sum(b.amount) from billed b where b.offer_code = m.offer_code and b.month = m.month), 0)   as continuation_mrr
+  from months m;
+comment on view crm_v2.v_training_retention_monthly is
+  'Grain: month x training offer. Term-end cohort: terms ended, active at term end, converted to the $97/month continuation, churned at term end ($497), declined ($5k, not churn), continuation_rate (renewal rate for the $5k). Continuation book: continuing at start, billed, continuation churn and churn rate, continuation MRR (recurring kept revenue, not expansion).';
 
 -- 12j2. Placements: closer earnings toward the cap, accrued fee, completion and guarantee.
 create view crm_v2.v_placements as
@@ -2502,6 +2652,7 @@ select f.contact_id,
        count(*) filter (where f.deal_type <> 'new_business')            as expansion_contracts,
        sum(f.signing_value)                                             as committed_revenue,
        sum(f.usage_fees_after_signing)                                  as usage_fees,
+       sum(f.continuation_fees)                                         as continuation_fees,
        sum(f.total_billed)                                              as total_billed,
        sum(f.net_cash_collected)                                        as net_cash_ltv,
        sum(f.refunded + f.charged_back - f.chargeback_reversed)         as refunds_and_chargebacks
@@ -2588,7 +2739,7 @@ with root as (
   select eh.contract_id, eh.won_month, eh.won_at, eh.has_onboarding, eh.onboarding_within_5d, eh.first_value_at,
          eh.days_to_first_value, eh.churned_before_first_value, f.signing_value,
          f.refunded + f.charged_back - f.chargeback_reversed + f.written_off as root_losses,
-         f.usage_fees_after_signing as root_usage, f.net_cash_collected as root_cash
+         f.usage_fees_after_signing as root_usage, f.continuation_fees as root_continuation, f.net_cash_collected as root_cash
     from crm_v2.v_enrollment_health eh
     join crm_v2.v_contract_financials f on f.contract_id = eh.contract_id
    where eh.deal_type = 'new_business'
@@ -2597,6 +2748,7 @@ with root as (
          sum(f.signing_value + f.usage_fees_after_signing
              - (f.refunded + f.charged_back - f.chargeback_reversed + f.written_off)) as expansion_net,
          sum(f.net_cash_collected)                                                     as expansion_cash,
+         sum(f.continuation_fees)                                                      as expansion_continuation,
          min(eh.won_at)                                                                as first_expansion_won_at
     from crm_v2.v_contract_roots r
     join crm_v2.v_contract_financials f on f.contract_id = r.contract_id
@@ -2622,6 +2774,7 @@ select root.won_month                                                         as
              / nullif(sum(root.signing_value) - coalesce(sum(root.signing_value) filter (where root.churned_before_first_value), 0), 0), 4) as cr9_expansion,
        round((sum(root.signing_value) - sum(root.root_losses) + sum(root.root_usage) + coalesce(sum(e.expansion_net), 0))
              / nullif(sum(root.signing_value), 0), 4)                         as nrr,
+       sum(root.root_continuation) + coalesce(sum(e.expansion_continuation), 0) as continuation_revenue,
        sum(root.root_cash) + coalesce(sum(e.expansion_cash), 0)               as vm9_net_cash_collected,
        round((sum(root.root_cash) + coalesce(sum(e.expansion_cash), 0)) / count(*), 2) as vm10_ltv_per_customer,
        round((percentile_cont(0.5) within group (order by crm_v2.days_between(root.won_at, e.first_expansion_won_at)))::numeric, 2) as dt9_median_days_to_expansion
@@ -2629,7 +2782,7 @@ select root.won_month                                                         as
   left join exp e on e.root_contract_id = root.contract_id
  group by root.won_month;
 comment on view crm_v2.v_bowtie_right_monthly is
-  'Grain: win cohort month (new_business). Right side of the bowtie: CR7 onboarding success (DFY recruitment only: onboarding call within 5 days of the win / DFY recruitment customers; NULL in months with none), first value and time to first value, CR8 GRR, CR9 expansion, NRR, net cash and LTV. Expansion has no time window and includes usage fees (extra hires, job posts, months) plus upsell and cross-sell contracts.';
+  'Grain: win cohort month (new_business). Right side of the bowtie: CR7 onboarding success (DFY recruitment only: onboarding call within 5 days of the win / DFY recruitment customers; NULL in months with none), first value and time to first value, CR8 GRR, CR9 expansion, NRR, net cash and LTV. Expansion has no time window and includes usage fees (extra hires, job posts, Ops months) plus upsell and cross-sell contracts. Training $97/month continuation is NOT expansion: it is reported as continuation_revenue (recurring kept revenue) and is not in CR9 or NRR (decision 2026-12-12).';
 
 -- 12o. Follow-up effectiveness, deal grain.
 --   Eligible = deals that entered "awaiting decision" (opportunity not decided
@@ -3053,6 +3206,17 @@ select 'hire_fee_price_pending', 'placement', p.placement_id, 'placed a ' || p.h
  where p.replaces_placement_id is null
    and exists (select 1 from crm_v2.offer_fee_rules r where r.offer_id = k.offer_id and r.fee_type = 'per_hire_flat'
                   and r.hire_role = p.hire_role and r.price_pending)
+union all
+select 'continuation_not_billed', 'enrollment', t.enrollment_id, 'active $497 enrollment past day 90 with no $97 continuation billed for last month'
+  from crm_v2.v_training_retention t
+ where t.continuation_mode = 'automatic' and t.status = 'active'
+   and t.program_ends_at < now() - interval '7 days'
+   and coalesce(t.last_continuation_month, '1900-01-01') < (crm_v2.biz_month(now()) - interval '1 month')::date
+union all
+select 'program_term_open', 'enrollment', t.enrollment_id, '$5k program ended over 30 days ago: no continuation and not marked completed'
+  from crm_v2.v_training_retention t
+ where t.continuation_mode = 'opt_in' and t.status = 'active' and t.continuation_months = 0
+   and t.program_ends_at < now() - interval '30 days'
 union all
 select 'replacement_owed', 'placement', v.placement_id, 'rep left under the replacement guarantee and has no replacement yet'
   from crm_v2.v_placements v

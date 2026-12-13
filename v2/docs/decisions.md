@@ -2,7 +2,7 @@
 
 Business decisions for CRM Analytics v2. Each one is built into the schema, views and tests.
 
-Decisions 1 to 6 (2026-11-29) were made on the first version of the model. On 2026-12-01 the model was rebuilt on HubSpot's layers and the Winning by Design bowtie (decisions 7 to 22). On 2026-12-02 Samuel answered the open assumptions (decisions 23 to 29), and on 2026-12-03 he answered the follow-up questions (decisions 30 to 33); rows they replace are marked superseded. Decisions 1 to 6 still hold; where their text below says "opportunity" or "stage won", read "deal" and "deal status won".
+Decisions 1 to 6 (2026-11-29) were made on the first version of the model. On 2026-12-01 the model was rebuilt on HubSpot's layers and the Winning by Design bowtie (decisions 7 to 22). On 2026-12-02 Samuel answered the open assumptions (decisions 23 to 29), on 2026-12-03 he answered the follow-up questions (decisions 30 to 33), and on 2026-12-12 he confirmed the closer plans and gave the training terms (decisions 34 to 38); rows they replace are marked superseded. Decisions 1 to 6 still hold; where their text below says "opportunity" or "stage won", read "deal" and "deal status won".
 
 | # | Date | Topic | Decision |
 |---|---|---|---|
@@ -28,7 +28,7 @@ Decisions 1 to 6 (2026-11-29) were made on the first version of the model. On 20
 | 20 | 2026-12-01 | Closer fee (assumption) | SUPERSEDED by 23. Was: 9% or 6% of first-year comp in two comp bands |
 | 21 | 2026-12-01 | First value | Recruitment: first rep placed. Training: first payment cleared plus community join |
 | 22 | 2026-12-01 | Defaults kept | SUPERSEDED by 24, 25 and 26. Was: CR7 window 30 days; Ops first value = systems live; both training directions are upsells |
-| 23 | 2026-12-02 | Closer fee | Two plans: 9% of the closer's earnings until $100k earned, or 3% until $300k earned. Fee accrues as the closer earns; placement completed when the cap is reached |
+| 23 | 2026-12-02 | Closer fee | Two plans: 9% of the closer's earnings until $100k earned, or 3% until $300k earned (confirmed again by 34). Fee accrues as the closer earns; placement completed when the cap is reached |
 | 24 | 2026-12-02 | Training upsell direction | Only $497 program to $5k training is an upsell. $5k to $497 is not |
 | 25 | 2026-12-02 | Ops first value | The day the systems go live (`systems_live_at`). Confirmed |
 | 26 | 2026-12-02 | Onboarding success (CR7) | SUPERSEDED by 31. Was: onboarding call within 5 days after the first payment, for every offer |
@@ -39,6 +39,11 @@ Decisions 1 to 6 (2026-11-29) were made on the first version of the model. On 20
 | 31 | 2026-12-03 | Onboarding | Only DFY recruitment has an onboarding call. It must happen within 5 days of the win (won timestamp). CR7 = DFY recruitment only |
 | 32 | 2026-12-03 | Guarantee scope | The replacement guarantee is for DFY placements only. Free and DIY have none |
 | 33 | 2026-12-03 | Sales manager fee | $5,000 upfront per sales manager hired, like a CSM |
+| 34 | 2026-12-12 | Closer plans confirmed | 3% capped at $300k earned, plus 9% capped at $100k earned. No 6% anywhere in the model |
+| 35 | 2026-12-12 | $497 program term | 90-day program. From day 91 the customer keeps paying $97/month, automatically unless canceled (assumption, to confirm). Canceling at that point = churn |
+| 36 | 2026-12-12 | $5k program term | 1-year program. After the year the customer may continue at $97/month if they want (opt-in). Not opting in = completed, measured as a renewal rate, not churn |
+| 37 | 2026-12-12 | $97 months | Recurring kept revenue, not expansion. Not in CR9 or NRR; reported on their own |
+| 38 | 2026-12-12 | Ops months | Unchanged: still counted as usage expansion in CR9 and NRR, waiting on Samuel |
 
 ## 1. Won = contract signed and first payment cleared
 
@@ -321,3 +326,42 @@ Samuel: the replacement guarantee is only for DFY. Free job post and DIY placeme
 ## 33. Sales manager fee: $5,000 (2026-12-03)
 
 Samuel: the sales manager hire fee is $5,000 upfront, like a CSM. Rule `dfy_hire_sales_manager` now has amount 5,000 and `price_pending = false`. The `price_pending` column and the `hire_fee_price_pending` check stay in the model for any future fee that is agreed before its price is known; no rule uses them today.
+
+## 34. Closer plans confirmed (2026-12-12)
+
+Samuel confirmed: 3% capped at $300k (plus 9% capped at $100k), both on the placed closer's earnings as they accrue (decision 23). Checked: the seeds (`dfy_closer_plan_9pct` rate 0.09 cap 100,000 and `dfy_closer_plan_3pct` rate 0.03 cap 300,000), the docs and the tests all say 3%. The only "6%" left is the historical quote in decision 20, which is marked superseded. A guardrail test now checks the two seeded plans.
+
+## 35. $497 program: 90 days, then $97/month automatically (2026-12-12)
+
+Samuel: the $497 training is a 90-day program; after day 90 the customer keeps paying $97 per month.
+
+**Assumption to confirm:** the $97/month starts automatically on day 91 unless the customer cancels. Canceling at that point counts as churn.
+
+**In the model.**
+- `offers.program_days` = 90 and `offers.continuation_mode` = `automatic` for the $497 offer.
+- `enrollments.program_ends_at` = won time + program days, set by a trigger and fixed.
+- New fee rule `training_497_continuation`: `monthly_recurring`, $97, `starts_after_days` = 90. The fee trigger refuses a continuation month before the term ends or after the enrollment churned or completed.
+- Canceling is recorded as enrollment status `churned` with the new reason `ec_canceled_continuation`. Canceling with no $97 month billed = churn at term end; canceling after one or more $97 months = continuation churn.
+- `v_dq_issues.continuation_not_billed` flags an active $497 enrollment past day 90 with no $97 month billed for last month.
+
+## 36. $5k program: 1 year, then an optional $97/month (2026-12-12)
+
+Samuel: the $5k training is a 1-year program. After the year, customers can continue at $97/month if they want. This replaces the short-lived "unknown after the year" open point from earlier the same day.
+
+**In the model.**
+- `offers.program_days` = 365 and `offers.continuation_mode` = `opt_in` for the $5k offer.
+- New fee rule `training_5k_continuation`: `monthly_recurring`, $97, `starts_after_days` = 365, same checks as the $497 one.
+- A customer who does not opt in is marked `completed` at the end of the term. That is not churn: `v_training_retention.declined_continuation` is true and `churned_at_term_end` stays false. The $5k is measured with a continuation (renewal) rate = converted / active at term end.
+- `v_dq_issues.program_term_open` flags a $5k enrollment more than 30 days past its term with no $97 month and not marked completed.
+
+## 37. $97 months are recurring kept revenue, not expansion (2026-12-12)
+
+- `offer_fee_rules.starts_after_days` marks continuation fees. They are not due at signing (`offer_signing_price` ignores them) and they are not usage expansion.
+- `v_contract_financials`: new column `continuation_fees`; `usage_fees_after_signing` no longer includes them; total billed, due to date, collection rate, outstanding balance and written off include them.
+- `v_customer_value` has a `continuation_fees` column; `v_bowtie_right_monthly` has `continuation_revenue`. Continuation is not in CR9 expansion or in NRR.
+- New views: `v_training_retention` (training enrollment: term end, active at term end, converted to continuation, churned during the program, churned at term end, declined continuation, continuation months and continuation churn) and `v_training_retention_monthly` (month x training offer: term-end cohort with continuation rate and $497 term-end churn rate; continuation book with customers at the start of the month, billed, continuation churn rate and continuation MRR).
+- Open: whether kept continuation revenue should also be added to GRR and NRR as retained revenue. Left out until the Ops months question (decision 38) is settled, since both are the same kind of choice.
+
+## 38. Ops months unchanged (2026-12-12)
+
+How DFY Ops months count in NRR is still being discussed with Samuel. Nothing changed: Ops months after signing stay in usage expansion (CR9 and NRR).

@@ -58,8 +58,8 @@ Design rules:
 | `pipeline_stages` | stage | The 5 lead stages and 3 deal stages: pipeline, order, entry criteria, owner role, default win probability (deal stages). |
 | `reason_codes` | reason | Controlled list of reasons, each in one of 18 categories. |
 | `marketing_channels` | channel | Channel list with `is_paid`. |
-| `offers` | offer | The 6 Nomadic Closer offers: business line, B2B or B2C, first value rule, `has_onboarding` and `has_replacement_guarantee` (both true only for DFY recruitment). |
-| `offer_fee_rules` | fee an offer can charge | The price list: signing fee, per job post, per hire (flat, or a closer plan: % of the closer's earnings until an earnings cap), monthly. `price_pending` marks a fee not priced yet (none today). |
+| `offers` | offer | The 6 Nomadic Closer offers: business line, B2B or B2C, first value rule, `has_onboarding` and `has_replacement_guarantee` (both true only for DFY recruitment), `program_days` and `continuation_mode` (training: $497 = 90 days, automatic $97/month after; $5k = 365 days, opt-in $97/month after). |
+| `offer_fee_rules` | fee an offer can charge | The price list: signing fee, per job post, per hire (flat, or a closer plan: % of the closer's earnings until an earnings cap), monthly. `price_pending` marks a fee not priced yet (none today). `starts_after_days` marks a continuation fee (training $97/month after the program term). |
 | `offer_ladder` | from offer x to offer | Allowed upsell and cross-sell paths. Training has one ($497 to $5k); nothing leads out of training. |
 
 ### People
@@ -106,7 +106,7 @@ Design rules:
 ### Delivery
 | Table | Grain | Purpose |
 |---|---|---|
-| `enrollments` | won contract | Created automatically on won. Community join (training), systems live (Ops), status with reasons. |
+| `enrollments` | won contract | Created automatically on won. Community join (training), systems live (Ops), `program_ends_at` (training term end, set automatically), status with reasons. |
 | `job_posts` | job post | Recruitment posts (free and DIY are charged per post). |
 | `placements` | placed rep | Hires for a recruitment customer (setter, closer, CSM, sales manager). Closers carry their fee plan; `completed_at` is set when earnings reach the cap. `ended_at`, end reason and `replaces_placement_id` for the replacement guarantee. First value for recruitment. |
 | `closer_earnings` | earnings report | Append-only earnings of a placed closer. A trigger counts them toward the plan cap, accrues the fee and creates the fee row. |
@@ -209,7 +209,7 @@ erDiagram
 - Tasks belong to a lead or a deal; completion fields must match the status.
 - Enrollment pause and churn need reasons of category `enrollment_pause` / `enrollment_churn`.
 
-## 6. Analytics views (25)
+## 6. Analytics views (27)
 
 | View | Grain | Answers |
 |---|---|---|
@@ -220,7 +220,7 @@ erDiagram
 | `v_closed_at_stage` | closed lead or lost deal | Lost or disqualified at which stage, and why |
 | `v_stage_durations` | record x stage visit | Time in stage (velocity) for both pipelines |
 | `v_installment_status` | installment | Paid, partially paid, overdue, upcoming, void |
-| `v_contract_financials` | contract | Signing value, usage fees, collected, net cash, collection rate, refunds, written off, schedule gap |
+| `v_contract_financials` | contract | Signing value, usage fees, continuation fees (training $97/month, kept revenue), collected, net cash, collection rate, refunds, written off, schedule gap |
 | `v_contract_roots` | contract | Which original contract an upsell or cross-sell grew from |
 | `v_enrollment_health` | enrollment | DFY recruitment onboarding call within 5 days of the win (NULL for other offers), first value, time to first value, churn before value |
 | `v_contact_lifecycle` | contact | Bowtie lifecycle timestamps and current stage, non-client evangelists |
@@ -237,7 +237,9 @@ erDiagram
 | `v_channel_economics_monthly` | month x channel x model | Cost per lead, CAC media and fully loaded, ROAS |
 | `v_pipeline_forecast` | open deal | Weighted pipeline with learned stage probabilities |
 | `v_placements` | placement | Closer earnings toward the cap, accrued fee, max fee, completion, guarantee (DFY only) end and status, replacements |
-| `v_dq_issues` | problem | 19 data quality checks (incl. `hire_fee_price_pending`, `replacement_owed`); should be empty |
+| `v_training_retention` | training enrollment | Term end, active at term end, converted to the $97 continuation, churned at term end ($497), declined ($5k, not churn), continuation months and churn |
+| `v_training_retention_monthly` | month x training offer | Term-end cohort (continuation rate, $497 term-end churn rate) and continuation book (continuing at start, continuation churn rate, continuation MRR) |
+| `v_dq_issues` | problem | 21 data quality checks (incl. `replacement_owed`, `continuation_not_billed`, `program_term_open`); should be empty |
 
 ## 7. Metric catalog
 
@@ -327,7 +329,8 @@ Caveat: this is correlation. Reps follow up more on deals that already look like
 | Metric | Formula |
 |---|---|
 | Signing value (committed) | fees incurred at signing, after discounts |
-| Usage fees | fees incurred after signing (hires, extra job posts, Ops months) |
+| Usage fees | fees incurred after signing (hires, extra job posts, Ops months); usage expansion |
+| Continuation fees | training $97/month after the program term; recurring kept revenue, not expansion (not in CR9 or NRR) |
 | Net cash collected | charges - refunds - chargebacks + reversals |
 | Collection rate | gross collected / due to date (installments due + fees incurred) |
 | Refund rate | refunded / gross collected |
@@ -353,6 +356,15 @@ Rep pay buckets: commissions on new business contracts and base pay of setters, 
 
 Models: first touch, last touch, linear, position based (40% first, 40% last, 20% spread over the middle). Direct visits are kept. Expansion deals are not attributed to marketing.
 
+### Training retention (`v_training_retention_monthly`)
+| Metric | Formula |
+|---|---|
+| Continuation rate (term-end cohort) | converted to $97/month / active at term end. For the $5k this is the renewal rate |
+| $497 term-end churn rate | canceled at day 90 with no $97 month / active at term end |
+| $5k declined continuation | completed the year without opting in (not churn) |
+| Continuation churn rate | continuation customers who churned in the month / continuation customers billed the month before |
+| Continuation MRR | $97 fees billed for the month |
+
 ## 8. Data to synthesize later (keep it small)
 
 - 6 to 8 reps (3 setters, 2 closers, 1 customer success, 1 manager), one promotion from setter to closer.
@@ -360,11 +372,11 @@ Models: first touch, last touch, linear, position based (40% first, 40% last, 20
 - Outreach attempts, setter and closer calls with the first-round mix of confirmations, cancels, reschedules and no-shows.
 - About 30% of opportunities awaiting decision, with follow-up tasks (some late) and follow-up calls.
 - Training wins on plans with some failed charges, refunds and one chargeback; recruitment wins with job posts and placements (closers on both plans, some reaching the cap within a month, a few guarantee replacements); a few Ops cross-sells with monthly fees and one cancellation.
-- A handful of upsells ($497 to $5k), training students whose company later buys recruitment or Ops as new business, referral partners who never buy, and one churned enrollment.
+- A handful of upsells ($497 to $5k), training students whose company later buys recruitment or Ops as new business, $497 students on the $97 continuation (some canceling at day 90, some later), $5k students who opt in or complete, referral partners who never buy, and one churned enrollment.
 
 ## 9. How it was validated
 
 Local PostgreSQL 17, throwaway database:
-1. `schema/crm_v2.sql` loads with `ON_ERROR_STOP` (32 tables, 25 views, 18 enums).
-2. `tests/smoke_test.sql` runs 8 stories through every layer (see the file header) and prints every main view. `v_dq_issues` returns 0 rows.
-3. `tests/guardrail_tests.sh` runs 89 cases: 68 must fail (each fails with the expected rule) and 21 must pass (all pass).
+1. `schema/crm_v2.sql` loads with `ON_ERROR_STOP` (32 tables, 27 views, 18 enums).
+2. `tests/smoke_test.sql` runs 12 stories through every layer (see the file header) and prints every main view. `v_dq_issues` returns 0 rows.
+3. `tests/guardrail_tests.sh` runs 103 cases: 76 must fail (each fails with the expected rule) and 27 must pass (all pass).

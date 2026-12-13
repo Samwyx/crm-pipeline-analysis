@@ -7,9 +7,9 @@ The model covers:
 - a setter-side lead pipeline and a closer-side deal pipeline, with stages that only move forward and outcomes (lost, disqualified, nurture, won) as statuses with reasons
 - setter, closer and onboarding calls: show, no-show, cancellation, canceled-by-us, confirmation and reschedule rates, booked-in-advance time, start delay, speed to lead
 - follow-ups as tasks, and follow-up effectiveness for deals awaiting a decision
-- the Nomadic Closer offer catalog and price list (job posts, admin fee, per-hire fees, closer % plans on accrued earnings up to a cap, monthly Ops systems, training programs), upsells and cross-sells on an offer ladder
+- the Nomadic Closer offer catalog and price list (job posts, admin fee, per-hire fees, closer % plans on accrued earnings up to a cap, monthly Ops systems, training programs with a 90-day or 1-year term and a $97/month continuation), upsells and cross-sells on an offer ladder
 - contracts, fees, payment plans, payments, refunds and chargebacks; enrollments, job posts, placements (with the DFY replacement guarantee), the DFY onboarding call and closer earnings for delivery
-- multi-touch attribution (first, last, linear, position based), CAC media only and fully loaded, ROAS, LTV, GRR and NRR
+- training retention (term end, continuation rate, continuation churn), multi-touch attribution (first, last, linear, position based), CAC media only and fully loaded, ROAS, LTV, GRR and NRR
 - a timestamp and a reason on every important change, plus a full audit log
 
 **Status: schema only.** No business data yet. Synthetic data comes next. Business decisions (and the assumptions still to confirm) are in `docs/decisions.md`.
@@ -19,11 +19,11 @@ The model covers:
 ```
 v2/
   README.md                  this file
-  schema/crm_v2.sql          the whole model: enums, 32 tables, triggers, seed config, 25 views, RLS
+  schema/crm_v2.sql          the whole model: enums, 32 tables, triggers, seed config, 27 views, RLS
   docs/data_model.md         layers, lifecycle, entities, ERD, rules, views and metric catalog
   docs/decisions.md          every business decision with its date
-  tests/smoke_test.sql       8 customer stories through every layer, prints the main views
-  tests/guardrail_tests.sh   89 cases that must fail or must pass
+  tests/smoke_test.sql       12 customer stories through every layer, prints the main views
+  tests/guardrail_tests.sh   103 cases that must fail or must pass
 ```
 
 ## How to run the tests
@@ -38,4 +38,5 @@ PGDATABASE=crm_test bash tests/guardrail_tests.sh
 
 - The smoke test runs in one transaction and rolls back. `v_dq_issues` should print 0 rows.
 - The guardrail script drops and recreates `crm_v2` for each case. Every "must fail" line should show an `ERROR` and every "must pass" line should show `OK`. Any line with `FAIL` means a rule is broken.
-- Last run (2026-12-03, Postgres 17): schema loads cleanly, smoke test passes with 0 data quality issues, guardrails 68 of 68 must-fail cases fail as expected and 21 of 21 must-pass cases pass.
+- Last run (2026-12-12, Postgres 17): schema loads cleanly, smoke test passes with 0 data quality issues, guardrails 76 of 76 must-fail cases fail as expected and 27 of 27 must-pass cases pass.
+- Some checks compare against the current date (for example open calls and continuation months due), so the smoke test is dated for runs in December 2026; after that a few `v_dq_issues` rows can appear just because time passed.
